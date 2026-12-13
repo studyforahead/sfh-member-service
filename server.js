@@ -8,8 +8,8 @@
  * write access to customer metafields or metaobjects), so member actions
  * are posted to this service through a Shopify App Proxy:
  *
- *   Browser -> POST https://<shop>/apps/sfh-member/log-run
- *   Shopify -> POST https://<this service>/log-run
+ *   Browser -> POST https://<shop>/apps/sfh-member/track
+ *   Shopify -> POST https://<this service>/track
  *              ?shop=...&logged_in_customer_id=...&timestamp=...&signature=...
  *
  * Shopify signs every proxied request with the app secret and supplies
@@ -18,6 +18,8 @@
  * the request body, so a member can only ever write their own data.
  *
  * Writes land in Shopify's own data layer via the Admin GraphQL API:
+ *   - Run tracking: the member's sfh.run_log customer metafield
+ *       (dates logged per protocol; tracking never gates reviews)
  *   - To-run list, likes, member lists:
  *       customer metafields, namespace "sfh" (type json)
  *   - Reviews: metaobjects of type "sfh_review" (storefront PUBLIC_READ)
@@ -207,11 +209,12 @@ async function writeCustomerField(customerGid, key, value) {
 }
 
 /* Data shapes stored in the json customer metafields:
- *   run_log : legacy tracking log. The sfh.run_log customer metafield
- *             definition still exists in Shopify, but nothing in the
- *             theme or this service reads or writes it any more:
- *             reviews are open to every signed-in member, and reviews
- *             carry no days count.
+ *   run_log : { "<handle>": { "t": "<title>", "dates": ["YYYY-MM-DD"] } }
+ *             written by /track — one run per day per protocol, dates in
+ *             the shop timezone. A protocol whose dates empty out is
+ *             removed from the object. Tracking is a log only: reviews
+ *             are open to every signed-in member whether or not they
+ *             track, and reviews carry no days count.
  *   to_run  : [{ "p": "<product handle>", "t": "<title>" }]
  *   likes   : ["<product handle>", ...]
  *   review_likes : ["<review numeric id>", ...]
@@ -328,6 +331,34 @@ function todayInShopTz() {
 /* Action handlers. ctx.customerGid is the signed-in member, from the  */
 /* verified proxy parameters only.                                     */
 /* ------------------------------------------------------------------ */
+
+async function handleTrack(ctx, body) {
+  // Toggles TODAY's run for this protocol in the member's sfh.run_log.
+  // One run per day per protocol max: if today's date (shop timezone)
+  // is already logged it comes off, otherwise it goes on. The protocol's
+  // entry is dropped when its dates empty out. Tracking gates nothing —
+  // reviews stay open to every signed-in member either way.
+  const handle = cleanHandle(body.protocol_handle);
+  if (!handle) return [400, { ok: false, error: 'bad_protocol_handle' }];
+  const { fields } = await readCustomer(ctx.customerGid);
+  const stored = fields.run_log;
+  const log =
+    stored && typeof stored === 'object' && !Array.isArray(stored) ? { ...stored } : {};
+  const today = todayInShopTz();
+  const prev = log[handle] && typeof log[handle] === 'object' ? log[handle] : { t: '', dates: [] };
+  const dates = (Array.isArray(prev.dates) ? prev.dates : []).filter(
+    (d) => typeof d === 'string'
+  );
+  const has = dates.includes(today);
+  const nextDates = has ? dates.filter((d) => d !== today) : [...dates, today].sort();
+  if (nextDates.length > 0) {
+    log[handle] = { t: cleanTitle(body.protocol_title) || prev.t || '', dates: nextDates };
+  } else {
+    delete log[handle];
+  }
+  await writeCustomerField(ctx.customerGid, 'run_log', log);
+  return [200, { ok: true, tracked_today: !has, runs: nextDates.length }];
+}
 
 async function handleToRun(ctx, body) {
   const handle = cleanHandle(body.protocol_handle);
@@ -567,6 +598,7 @@ async function handleListAdd(ctx, body) {
 }
 
 const ROUTES = {
+  track: handleTrack,
   'to-run': handleToRun,
   like: handleLike,
   review: handleReview,

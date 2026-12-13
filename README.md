@@ -1,12 +1,14 @@
 # SFH Member Service
 
 The write half of the STUDY FOR A HEAD protocol platform. Shopify themes can
-read member data but cannot write it, so the member actions — To run, Like,
-Write a review, member lists — are posted to this small service, which writes
-them into Shopify's own data layer through the Admin GraphQL API. Reviews are
-open to every signed-in member right away: there is no tracking gate, and
-reviews carry no days count (changed 2026-12-13: the review form no longer
-asks for days, and the service neither requires, validates nor stores one).
+read member data but cannot write it, so the member actions — Track a run,
+To run, Like, Write a review, member lists — are posted to this small
+service, which writes them into Shopify's own data layer through the Admin
+GraphQL API. Reviews are open to every signed-in member right away: there is
+no tracking gate, and reviews carry no days count (changed 2026-12-13: the
+review form no longer asks for days, and the service neither requires,
+validates nor stores one). Tracking came back the same day as a log only —
+`/track` records a member's runs, and it gates nothing.
 
 No dependencies. Node 18 or newer. One file: `server.js`.
 
@@ -36,6 +38,7 @@ Failure: `{ "ok": false, "error": "<code>" }` with a matching HTTP status.
 
 | Endpoint | Body | Writes | Returns |
 |---|---|---|---|
+| `/track` | `{ "protocol_handle", "protocol_title" }` | Toggles today's date (shop timezone) in the member's `sfh.run_log` metafield under that protocol: `{ "<handle>": { "t": title, "dates": ["YYYY-MM-DD", ...] } }`; an entry whose dates empty out is removed | `{ tracked_today, runs }` (`runs` = total logged days for that protocol) |
 | `/to-run` | `{ "protocol_handle", "protocol_title", "on": true/false }` | Adds/removes the protocol in the member's `sfh.to_run` metafield | `{ on }` |
 | `/like` | `{ "protocol_handle", "on": true/false }` | Updates the member's `sfh.likes` metafield and the product's `sfh.like_count` metafield (±1, never below 0) | `{ on, like_count }` |
 | `/review` | `{ "protocol_handle", "protocol_title", "worked": true/false, "text" }` | Creates an `sfh_review` metaobject (status ACTIVE) and recomputes the product's `sfh.worked_pct` from all reviews for that protocol | `{ review_id, worked_pct }` |
@@ -52,6 +55,10 @@ Rules the service enforces, so the theme never has to be trusted:
   there is no tracking gate. Reviews carry no days count: `days_run` is
   not part of the `/review` contract (a body that still sends it is
   ignored) and there is no `days_run_invalid` error.
+- **Tracking gates nothing.** `/track` logs at most one run per day per
+  protocol (today in the shop timezone); posting again the same day
+  removes that day's run. It is a member log only — it never unlocks,
+  blocks or feeds reviews.
 - **Like counts move once per member.** Re-liking or un-liking twice changes
   nothing the second time.
 - **Comments are checked against the review.** `/comment` refuses a
@@ -85,8 +92,11 @@ Rules the service enforces, so the theme never has to be trusted:
 - Customer metafield definitions (namespace `sfh`, type `json`,
   storefront PUBLIC_READ): `run_log`, `to_run`, `likes`, `lists`,
   `review_likes`.
-  (`run_log` is legacy: the definition still exists, but nothing in the
-  theme or this service reads or writes it since reviews were unlocked.)
+  (`run_log` is live again as of 2026-12-13: `/track` writes it in the
+  shape `{ "<handle>": { "t": title, "dates": ["YYYY-MM-DD", ...] } }`,
+  and the Lists page renders it as the member's "Your runs" block.
+  Reviews remain open and ungated — nothing reads `run_log` to decide
+  who may review.)
   A signed-in member's own values are what the theme reads as
   `customer.metafields.sfh.*`.
 - Product metafield definition `sfh.like_count` (integer). The existing
