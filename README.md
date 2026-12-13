@@ -4,8 +4,9 @@ The write half of the STUDY FOR A HEAD protocol platform. Shopify themes can
 read member data but cannot write it, so the member actions — To run, Like,
 Write a review, member lists — are posted to this small service, which writes
 them into Shopify's own data layer through the Admin GraphQL API. Reviews are
-open to every signed-in member right away: there is no tracking gate, and the
-days on a review are the member's own count, entered in the review form.
+open to every signed-in member right away: there is no tracking gate, and
+reviews carry no days count (changed 2026-12-13: the review form no longer
+asks for days, and the service neither requires, validates nor stores one).
 
 No dependencies. Node 18 or newer. One file: `server.js`.
 
@@ -37,21 +38,31 @@ Failure: `{ "ok": false, "error": "<code>" }` with a matching HTTP status.
 |---|---|---|---|
 | `/to-run` | `{ "protocol_handle", "protocol_title", "on": true/false }` | Adds/removes the protocol in the member's `sfh.to_run` metafield | `{ on }` |
 | `/like` | `{ "protocol_handle", "on": true/false }` | Updates the member's `sfh.likes` metafield and the product's `sfh.like_count` metafield (±1, never below 0) | `{ on, like_count }` |
-| `/review` | `{ "protocol_handle", "protocol_title", "worked": true/false, "text", "days_run" }` | Creates an `sfh_review` metaobject (status ACTIVE) and recomputes the product's `sfh.worked_pct` from all reviews for that protocol | `{ review_id, days_run, worked_pct }` |
+| `/review` | `{ "protocol_handle", "protocol_title", "worked": true/false, "text" }` | Creates an `sfh_review` metaobject (status ACTIVE) and recomputes the product's `sfh.worked_pct` from all reviews for that protocol | `{ review_id, worked_pct }` |
 | `/list-create` | `{ "name" }` | Adds an empty list to the member's `sfh.lists` metafield | `{ name }` |
 | `/list-item` | `{ "name", "protocol_handle", "protocol_title", "on" }` | Adds/removes a protocol in one of the member's lists | `{ on }` |
 | `/list-add` | `{ "name", "protocol_handle", "protocol_title" }` | Adds the protocol to the member's named list in `sfh.lists`, creating the list with the protocol in it when the member has no list by that name yet (the protocol page picker's one call, for both existing lists and its "New list" field) | `{ name, on, created, already }` |
+| `/comment` | `{ "review_id", "protocol_handle", "text" }` | Creates an `sfh_comment` metaobject (status ACTIVE) on the named review, after checking the review exists and belongs to that protocol | `{ comment_id }` |
+| `/review-like` | `{ "review_id", "on": true/false }` | Adds/removes the review in the member's `sfh.review_likes` metafield and moves the review's `like_count` field by one (never below 0) | `{ on, like_count }` |
 | `/health` (GET) | — | — | `{ "ok": true }` |
 
 Rules the service enforces, so the theme never has to be trusted:
 
 - **Reviews are open.** Any signed-in member may post a review right away;
-  there is no tracking gate. The `days_run` stored on the review is the
-  member's own count from the review form, validated server-side as a whole
-  number of 0 or more (anything else is refused with
-  `400 { "error": "days_run_invalid" }`).
+  there is no tracking gate. Reviews carry no days count: `days_run` is
+  not part of the `/review` contract (a body that still sends it is
+  ignored) and there is no `days_run_invalid` error.
 - **Like counts move once per member.** Re-liking or un-liking twice changes
   nothing the second time.
+- **Comments are checked against the review.** `/comment` refuses a
+  review id that does not resolve to an `sfh_review` for the named
+  protocol (`404 review_not_found`); text is required and capped at
+  1,000 characters. Reviews are named by their numeric metaobject id
+  (the theme sends `metaobject.system.id`); a full GID is accepted and
+  normalised.
+- **Review likes move once per member.** Same rule as protocol likes:
+  re-liking or un-liking twice changes nothing the second time, and
+  the count never drops below 0.
 - **Adding to a list is idempotent.** `/list-add` matches the list name
   case-insensitively (the same rule as `/list-create`'s duplicate check),
   and adding a protocol that is already in the list is a no-op that writes
@@ -60,13 +71,20 @@ Rules the service enforces, so the theme never has to be trusted:
 
 ## Where the data lives (already created in Shopify, 2026-12-13)
 
+- Metaobject definition **Protocol Comment** (`sfh_comment`):
+  `review_id`, `protocol_handle`, `member_id`, `member_name`,
+  `text`, `date`. Storefront access PUBLIC_READ, publishable — this is
+  what the theme's Reviews block renders under each review.
 - Metaobject definition **Protocol Review** (`sfh_review`):
   `protocol_handle`, `protocol_title`, `member_id`, `member_name`,
-  `worked` (boolean), `text`, `days_run` (integer), `date`.
+  `worked` (boolean), `text`, `date`, `like_count` (integer, moved by
+  `/review-like`). (The definition still carries a legacy `days_run`
+  field; nothing writes it any more.)
   Storefront access PUBLIC_READ, publishable — this is what the theme's
   Reviews block renders.
 - Customer metafield definitions (namespace `sfh`, type `json`,
-  storefront PUBLIC_READ): `run_log`, `to_run`, `likes`, `lists`.
+  storefront PUBLIC_READ): `run_log`, `to_run`, `likes`, `lists`,
+  `review_likes`.
   (`run_log` is legacy: the definition still exists, but nothing in the
   theme or this service reads or writes it since reviews were unlocked.)
   A signed-in member's own values are what the theme reads as
@@ -107,9 +125,9 @@ are account/hosting actions only the store owner can take:
    `SHOPIFY_CLIENT_SECRET` from the app in step 1. Start command:
    `npm start`. Confirm `https://<host>/health` returns `{"ok":true}`.
 4. **Point the proxy at the host** (step 2's proxy URL) if it was not set
-   already, and confirm on a protocol page while signed in: post a review
-   with a days count, reload, and the review shows with "Ran it N days";
-   open /pages/lists to see the To run list and likes.
+   already, and confirm on a protocol page while signed in: post a review,
+   reload, and the review shows; open /pages/lists to see the To run list
+   and likes.
 
 Until steps 1–3 are done, the theme's member buttons are visible to
 signed-in members and wired to `/apps/sfh-member/...`, but Shopify has no

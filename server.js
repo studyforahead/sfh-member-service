@@ -21,6 +21,9 @@
  *   - To-run list, likes, member lists:
  *       customer metafields, namespace "sfh" (type json)
  *   - Reviews: metaobjects of type "sfh_review" (storefront PUBLIC_READ)
+ *   - Comments on reviews: metaobjects of type "sfh_comment"
+ *   - Review likes: the review's like_count field, with each member's
+ *       liked review ids in the sfh.review_likes customer metafield
  *   - Like counts and the Worked percentage:
  *       product metafields sfh.like_count / sfh.worked_pct
  *
@@ -207,10 +210,11 @@ async function writeCustomerField(customerGid, key, value) {
  *   run_log : legacy tracking log. The sfh.run_log customer metafield
  *             definition still exists in Shopify, but nothing in the
  *             theme or this service reads or writes it any more:
- *             reviews are open to every signed-in member and the days
- *             on a review are entered by the member in the review form.
+ *             reviews are open to every signed-in member, and reviews
+ *             carry no days count.
  *   to_run  : [{ "p": "<product handle>", "t": "<title>" }]
  *   likes   : ["<product handle>", ...]
+ *   review_likes : ["<review numeric id>", ...]
  *   lists   : [{ "name": "<list name>", "items": [{ "p": ..., "t": ... }] }]
  */
 const asArray = (v) => (Array.isArray(v) ? v : []);
@@ -310,16 +314,6 @@ function cleanTitle(v) {
 function cleanText(v, max) {
   return typeof v === 'string' ? v.trim().slice(0, max) : '';
 }
-function cleanDaysRun(v) {
-  // The days on a review are entered by the member in the review form.
-  // Accept a JSON number or a digit string; it must be a whole number
-  // of 0 or more. Anything else is rejected.
-  let n = null;
-  if (typeof v === 'number') n = v;
-  else if (typeof v === 'string' && /^\d+$/.test(v.trim())) n = Number(v.trim());
-  if (n === null || !Number.isInteger(n) || n < 0 || n > 100000) return null;
-  return n;
-}
 function todayInShopTz() {
   // en-CA gives YYYY-MM-DD with these options in Node's ICU build.
   return new Intl.DateTimeFormat('en-CA', {
@@ -379,10 +373,8 @@ async function handleReview(ctx, body) {
   if (typeof body.worked !== 'boolean') return [400, { ok: false, error: 'worked_required' }];
   const text = cleanText(body.text, 2000);
   // Any signed-in member may review right away — there is no tracking
-  // gate. The days on the review are the member's own count, entered in
-  // the review form and validated here as a whole number of 0 or more.
-  const days = cleanDaysRun(body.days_run);
-  if (days === null) return [400, { ok: false, error: 'days_run_invalid' }];
+  // gate, and reviews carry no days count (2026-12-13): days_run is
+  // neither required, validated nor stored.
   const { customer } = await readCustomer(ctx.customerGid);
   const product = await getProduct(handle);
   const memberName =
@@ -398,14 +390,121 @@ async function handleReview(ctx, body) {
         { key: 'member_name', value: memberName },
         { key: 'worked', value: body.worked ? 'true' : 'false' },
         { key: 'text', value: text },
-        { key: 'days_run', value: String(days) },
         { key: 'date', value: todayInShopTz() },
       ],
     },
   });
   assertNoUserErrors(created.metaobjectCreate, 'metaobjectCreate sfh_review');
   const pct = await recomputeWorkedPct(handle, product.id);
-  return [200, { ok: true, review_id: created.metaobjectCreate.metaobject.id, days_run: days, worked_pct: pct }];
+  return [200, { ok: true, review_id: created.metaobjectCreate.metaobject.id, worked_pct: pct }];
+}
+
+/* ------------------------------------------------------------------ */
+/* Comments on reviews, and likes on reviews                           */
+/* ------------------------------------------------------------------ */
+
+const METAOBJECT_BY_ID = `
+  query SfhMetaobjectById($id: ID!) {
+    metaobject(id: $id) {
+      id
+      type
+      protocolHandle: field(key: "protocol_handle") { value }
+      likeCount: field(key: "like_count") { value }
+    }
+  }`;
+
+const COMMENT_CREATE = `
+  mutation SfhCommentCreate($metaobject: MetaobjectCreateInput!) {
+    metaobjectCreate(metaobject: $metaobject) {
+      metaobject { id handle }
+      userErrors { field message }
+    }
+  }`;
+
+const METAOBJECT_FIELDS_UPDATE = `
+  mutation SfhMetaobjectFieldsUpdate($id: ID!, $metaobject: MetaobjectUpdateInput!) {
+    metaobjectUpdate(id: $id, metaobject: $metaobject) {
+      metaobject { id }
+      userErrors { field message }
+    }
+  }`;
+
+function cleanReviewId(v) {
+  // Reviews are named by their numeric metaobject id (the theme sends
+  // metaobject.system.id). A full GID is accepted and normalised to it.
+  const s = typeof v === 'number' ? String(v) : typeof v === 'string' ? v.trim() : '';
+  const m = s.match(/^gid:\/\/shopify\/Metaobject\/(\d+)$/);
+  if (m) return m[1];
+  return /^\d{1,20}$/.test(s) ? s : null;
+}
+
+async function readReviewMetaobject(reviewId) {
+  const data = await adminGraphQL(METAOBJECT_BY_ID, {
+    id: `gid://shopify/Metaobject/${reviewId}`,
+  });
+  return data.metaobject || null;
+}
+
+async function handleComment(ctx, body) {
+  const reviewId = cleanReviewId(body.review_id);
+  if (!reviewId) return [400, { ok: false, error: 'bad_review_id' }];
+  const handle = cleanHandle(body.protocol_handle);
+  if (!handle) return [400, { ok: false, error: 'bad_protocol_handle' }];
+  const text = cleanText(body.text, 1000);
+  if (!text) return [400, { ok: false, error: 'text_required' }];
+  const review = await readReviewMetaobject(reviewId);
+  if (
+    !review ||
+    review.type !== 'sfh_review' ||
+    !review.protocolHandle ||
+    review.protocolHandle.value !== handle
+  ) {
+    return [404, { ok: false, error: 'review_not_found' }];
+  }
+  const { customer } = await readCustomer(ctx.customerGid);
+  const memberName =
+    [customer.firstName, customer.lastName].filter(Boolean).join(' ').trim() || 'Member';
+  const created = await adminGraphQL(COMMENT_CREATE, {
+    metaobject: {
+      type: 'sfh_comment',
+      capabilities: { publishable: { status: 'ACTIVE' } },
+      fields: [
+        { key: 'review_id', value: reviewId },
+        { key: 'protocol_handle', value: handle },
+        { key: 'member_id', value: String(ctx.customerId) },
+        { key: 'member_name', value: memberName },
+        { key: 'text', value: text },
+        { key: 'date', value: todayInShopTz() },
+      ],
+    },
+  });
+  assertNoUserErrors(created.metaobjectCreate, 'metaobjectCreate sfh_comment');
+  return [200, { ok: true, comment_id: created.metaobjectCreate.metaobject.id }];
+}
+
+async function handleReviewLike(ctx, body) {
+  const reviewId = cleanReviewId(body.review_id);
+  if (!reviewId) return [400, { ok: false, error: 'bad_review_id' }];
+  if (typeof body.on !== 'boolean') return [400, { ok: false, error: 'on_required' }];
+  const on = body.on;
+  const review = await readReviewMetaobject(reviewId);
+  if (!review || review.type !== 'sfh_review') {
+    return [404, { ok: false, error: 'review_not_found' }];
+  }
+  const current = review.likeCount ? Number(review.likeCount.value || 0) || 0 : 0;
+  const { fields } = await readCustomer(ctx.customerGid);
+  const liked = asArray(fields.review_likes).map(String);
+  const has = liked.includes(reviewId);
+  if (on === has) return [200, { ok: true, on, like_count: current }];
+  const next = on ? [...liked, reviewId] : liked.filter((x) => x !== reviewId);
+  const count = Math.max(0, current + (on ? 1 : -1));
+  await writeCustomerField(ctx.customerGid, 'review_likes', next);
+  const updated = await adminGraphQL(METAOBJECT_FIELDS_UPDATE, {
+    id: `gid://shopify/Metaobject/${reviewId}`,
+    metaobject: { fields: [{ key: 'like_count', value: String(count) }] },
+  });
+  assertNoUserErrors(updated.metaobjectUpdate, 'metaobjectUpdate sfh_review like_count');
+  return [200, { ok: true, on, like_count: count }];
 }
 
 async function handleListCreate(ctx, body) {
@@ -474,6 +573,8 @@ const ROUTES = {
   'list-create': handleListCreate,
   'list-item': handleListItem,
   'list-add': handleListAdd,
+  comment: handleComment,
+  'review-like': handleReviewLike,
 };
 
 /* ------------------------------------------------------------------ */
