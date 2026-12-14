@@ -1668,7 +1668,7 @@ const FEEDBACK_CREATE = `
     }
   }`;
 
-async function storeFeedback({ email, message, page }) {
+async function storeFeedback({ email, message, kind, page }) {
   const created = await adminGraphQL(FEEDBACK_CREATE, {
     metaobject: {
       type: 'sfh_feedback',
@@ -1677,6 +1677,7 @@ async function storeFeedback({ email, message, page }) {
         { key: 'message', value: message },
         { key: 'date', value: todayInShopTz() },
         { key: 'page', value: page || '' },
+        { key: 'kind', value: kind || '' },
       ],
     },
   });
@@ -1691,8 +1692,13 @@ async function handleFeedback(ctx, body) {
   // stored as given (length-capped) so the owner can reply when one
   // is left; no identity is taken from the proxy parameters.
   const email = cleanText(body.email, 200);
+  // The kind is the sender's own label for the suggestion, picked
+  // from the section's pills (Features / Studies / Protocols). It is
+  // optional — most feedback arrives with none — and capped like the
+  // other fields (cleanText trims to the cap).
+  const kind = cleanText(body.kind, 40);
   const page = cleanText(body.page, 300);
-  const id = await storeFeedback({ email, message, page });
+  const id = await storeFeedback({ email, message, kind, page });
   return [200, { ok: true, stored: true, emailed: false, feedback_id: id }];
 }
 

@@ -56,7 +56,7 @@ Failure: `{ "ok": false, "error": "<code>" }` with a matching HTTP status.
 | `/suggest` | `{ "title", "link" }` | Creates an `sfh_suggestion` metaobject (status ACTIVE, `vote_count` 0). Title is required and capped at 200 characters; the link (a URL or a DOI, stored as given) is optional and capped at 500 | `{ suggestion_id, id }` |
 | `/suggestion-vote` | `{ "suggestion_id", "on": true/false }` | Adds/removes the suggestion in the member's `sfh.suggestion_votes` metafield and moves the entry's `vote_count` field by one (never below 0) | `{ on, vote_count }` |
 | `/chat` | `{ "message", "mode"? }` or `{ "support_email", "support_message", "page"? }` | Support submissions create an `sfh_support` metaobject; everything else only reads | `{ intent, reply, links, results? }`; support answers add `{ stored, emailed }` (see Chat below) |
-| `/feedback` | `{ "message", "email"?, "page"? }` | Creates an `sfh_feedback` metaobject (admin-only). Open to any visitor — no identity is taken; the request still arrives through the signed proxy and is rate limited like the other public routes. Message is required and capped at 2,000 characters; the email is optional and capped at 200 | `{ stored: true, emailed: false, feedback_id }` — the service emails nothing itself; feedback reaches the owner through the same daily mail sweep as support requests |
+| `/feedback` | `{ "message", "email"?, "kind"?, "page"? }` | Creates an `sfh_feedback` metaobject (admin-only). Open to any visitor — no identity is taken; the request still arrives through the signed proxy and is rate limited like the other public routes. Message is required and capped at 2,000 characters; the email is optional and capped at 200; the kind is the sender's pill pick in the Feedback section (`Features` / `Studies` / `Protocols`), optional and capped at 40 | `{ stored: true, emailed: false, feedback_id }` — the service emails nothing itself; feedback reaches the owner through the same daily mail sweep as support requests |
 | `/research-search` | `{ "query" }` | Nothing — reads the four public research APIs only | `{ query, mode, terms, results, sources }` (see Search below) |
 | `/protocol-search` | `{ "problem" }` (or `{ "query" }`) | Nothing — reads products and review counts | `{ query, results, total_protocols }` (see Search below) |
 | `/health` (GET) | — | — | `{ "ok": true }` |
@@ -220,7 +220,9 @@ built-in SMTP client — the service still has no dependencies.
   NONE, not publishable) — written by `/chat`'s support flow, read in
   Admin → Content → Metaobjects.
 - Metaobject definition **Feedback** (`sfh_feedback`):
-  `email` (optional), `message` (required), `date`, `page`.
+  `email` (optional), `message` (required), `date`, `page`,
+  `kind` (optional — the sender's pill pick: Features, Studies or
+  Protocols; empty when none was chosen).
   Admin-only (storefront access NONE, not publishable) — written by
   `/feedback` from the homepage Feedback section, open to any visitor,
   read in Admin → Content → Metaobjects and swept into the owner's
