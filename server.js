@@ -1623,7 +1623,7 @@ const NEWS_ARTICLES_QUERY = `
   }`;
 
 async function latestNews() {
-  const data = await adminGraphQL(NEWS_ARTICLES_QUERY, { id: CONFIG.newsBlogId });
+  const data = await (async () => { const r = await fetch(`https://${CONFIG.shopDomain}/blogs/news.atom`, { headers: { Accept: 'application/atom+xml' } }); if (!r.ok) throw new Error('news feed HTTP ' + r.status); const x = await r.text(); const nodes = [...x.matchAll(/<entry>([\s\S]*?)<\/entry>/g)].slice(0, 5).map((m) => { const en = m[1]; const t = ((en.match(/<title[^>]*>([\s\S]*?)<\/title>/) || [])[1] || '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').trim(); const l = (en.match(/<link[^>]*href="([^"]+)"/) || [])[1] || ''; const p = (en.match(/<published>([^<]+)<\/published>/) || [])[1] || ''; return { title: t, handle: l.split('/').filter(Boolean).pop() || '', publishedAt: p }; }).filter((a) => a.title); return { blog: { handle: 'news', articles: { nodes } } }; })();
   if (!data.blog) return { handle: 'news', articles: [] };
   return {
     handle: data.blog.handle || 'news',
