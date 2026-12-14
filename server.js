@@ -39,6 +39,11 @@
  *       member's sfh.suggestion_votes metafield, with the running
  *       count on the entry's vote_count field, moved by
  *       /suggestion-vote
+ *   - Feedback: sfh_feedback metaobjects (admin-only, storefront
+ *       access NONE) written by /feedback. Open to any visitor — no
+ *       identity is taken or needed; the homepage Feedback section
+ *       posts through the same signed proxy and rate limit as the
+ *       other public routes.
  *
  * No dependencies. Node >= 18 (global fetch). Run: npm start
  */
@@ -1645,6 +1650,52 @@ async function storeSupportRequest({ email, message, page }) {
   return created.metaobjectCreate.metaobject.id;
 }
 
+/* --- Feedback storage --------------------------------------------------- */
+/*                                                                     */
+/*   /feedback — the homepage Feedback section. Open to everyone: a    */
+/*   visitor suggestion for a feature, a study, a protocol, or         */
+/*   anything that would improve the site. Stored as an sfh_feedback   */
+/*   metaobject (admin-only) and read by the owner from the daily      */
+/*   mail sweep, exactly like support requests. The service emails     */
+/*   nothing itself, and the response says so.                         */
+/* ---------------------------------------------------------------------- */
+
+const FEEDBACK_CREATE = `
+  mutation SfhFeedbackCreate($metaobject: MetaobjectCreateInput!) {
+    metaobjectCreate(metaobject: $metaobject) {
+      metaobject { id handle }
+      userErrors { field message }
+    }
+  }`;
+
+async function storeFeedback({ email, message, page }) {
+  const created = await adminGraphQL(FEEDBACK_CREATE, {
+    metaobject: {
+      type: 'sfh_feedback',
+      fields: [
+        { key: 'email', value: email || '' },
+        { key: 'message', value: message },
+        { key: 'date', value: todayInShopTz() },
+        { key: 'page', value: page || '' },
+      ],
+    },
+  });
+  assertNoUserErrors(created.metaobjectCreate, 'metaobjectCreate sfh_feedback');
+  return created.metaobjectCreate.metaobject.id;
+}
+
+async function handleFeedback(ctx, body) {
+  const message = cleanText(body.message, 2000);
+  if (!message) return [400, { ok: false, error: 'message_required' }];
+  // The email is optional — a suggestion stands on its own. It is
+  // stored as given (length-capped) so the owner can reply when one
+  // is left; no identity is taken from the proxy parameters.
+  const email = cleanText(body.email, 200);
+  const page = cleanText(body.page, 300);
+  const id = await storeFeedback({ email, message, page });
+  return [200, { ok: true, stored: true, emailed: false, feedback_id: id }];
+}
+
 /* --- News ---------------------------------------------------------------- */
 
 const NEWS_ARTICLES_QUERY = `
@@ -1893,6 +1944,7 @@ const PUBLIC_ROUTES = {
   'research-search': handleResearchSearch,
   'protocol-search': handleProtocolSearch,
   chat: handleChat,
+  feedback: handleFeedback,
 };
 
 const ROUTES = {
