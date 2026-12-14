@@ -45,6 +45,8 @@
 
 const http = require('http');
 const crypto = require('crypto');
+const net = require('net');
+const tls = require('tls');
 
 /* ------------------------------------------------------------------ */
 /* Config                                                              */
@@ -60,6 +62,17 @@ const CONFIG = {
   appSecret: process.env.SHOPIFY_APP_SECRET || process.env.SHOPIFY_CLIENT_SECRET || '',
   shopTimezone: process.env.SHOP_TIMEZONE || 'America/Vancouver',
   allowUnverifiedDev: process.env.ALLOW_UNVERIFIED_DEV === '1',
+  // Chat support mail (optional). The email leg of /chat's support flow
+  // sends only when SMTP_HOST, SMTP_USER, SMTP_PASS and SMTP_FROM are
+  // all set; without them support requests are still stored in Shopify
+  // and the endpoint answers emailed:false. It never claims otherwise.
+  smtpHost: process.env.SMTP_HOST || '',
+  smtpPort: Number(process.env.SMTP_PORT || 587),
+  smtpUser: process.env.SMTP_USER || '',
+  smtpPass: process.env.SMTP_PASS || '',
+  smtpFrom: process.env.SMTP_FROM || '',
+  supportEmail: process.env.SUPPORT_EMAIL || 'letters@studyforahead.com',
+  newsBlogId: 'gid://shopify/Blog/108781076696',
 };
 
 function requireConfig() {
@@ -1430,6 +1443,394 @@ async function handleProtocolSearch(ctx, body) {
   ];
 }
 
+/* --- Chat (public — no member identity) --------------------------------- */
+/*                                                                     */
+/*   /chat — the site assistant. It answers ONLY from the platform's   */
+/*   own data: protocol questions run the protocol search, research    */
+/*   questions run the research search, news questions read the News   */
+/*   blog, and support requests are stored as sfh_support metaobjects  */
+/*   (and emailed to the support inbox when SMTP is configured). No    */
+/*   external AI, nothing generated, nothing faked: a question the     */
+/*   data cannot answer gets a plain "no match" or the help text.      */
+/* ---------------------------------------------------------------------- */
+
+const CHAT_HELP =
+  'Ask me about protocols, research or news. Name a problem and I will find the protocol for it. Name a study topic and I will find the papers. Or pick Support and leave your email and what you need.';
+
+const SUPPORT_PATTERNS =
+  /\b(support|contact|talk to|human|real person|my account|my order|refund|password|sign[ -]?in|log[ -]?in|help desk|customer service)\b/i;
+const RESEARCH_PATTERNS =
+  /\b(study|studies|paper|papers|citation|citations|claim|research|journal|doi|pubmed|evidence|trial|trials|meta[-\s]?analysis)\b/i;
+const NEWS_PATTERNS = /\b(news|latest story|latest article|article|articles|headline|headlines|blog)\b/i;
+const PROTOCOL_PATTERNS =
+  /\b(protocol|protocols|run|fix|improve|help me|sleep|insomnia|stress|anxiety|focus|concentration|memory|tired|fatigue|energy|mood|depression|pain|weight|exercise|cold|light|caffeine|dopamine|serotonin|cortisol|breathing|meditation|fasting|sauna|recovery|addiction|habit|habits|procrastination|loneliness|anger|sadness|love)\b/i;
+
+function classifyChat(message, mode) {
+  const m = String(mode || '').toLowerCase();
+  if (['support', 'protocol', 'research', 'news'].includes(m)) return m;
+  const text = String(message || '');
+  if (SUPPORT_PATTERNS.test(text)) return 'support';
+  if (RESEARCH_PATTERNS.test(text)) return 'research';
+  if (NEWS_PATTERNS.test(text)) return 'news';
+  if (PROTOCOL_PATTERNS.test(text)) return 'protocol';
+  return 'help';
+}
+
+function cleanEmail(v) {
+  const s = typeof v === 'string' ? v.trim().slice(0, 200) : '';
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(s) ? s : null;
+}
+
+/* --- Support mail (SMTP, no dependencies) ------------------------------ */
+
+function smtpConfigured() {
+  return !!(CONFIG.smtpHost && CONFIG.smtpUser && CONFIG.smtpPass && CONFIG.smtpFrom);
+}
+
+function smtpSession(socket) {
+  let buffer = '';
+  const waiters = [];
+  socket.on('data', (chunk) => {
+    buffer += chunk.toString('utf8');
+    let idx;
+    while ((idx = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, idx).replace(/\r$/, '');
+      buffer = buffer.slice(idx + 1);
+      const w = waiters[0];
+      if (!w) continue;
+      w.lines.push(line);
+      // A reply is complete when the 4th char is a space (not '-').
+      if (/^\d{3} /.test(line) || /^\d{3}$/.test(line)) {
+        waiters.shift();
+        w.resolve(w.lines);
+      }
+    }
+  });
+  return {
+    readReply() {
+      return new Promise((resolve, reject) => {
+        const w = { lines: [], resolve, reject };
+        waiters.push(w);
+        setTimeout(() => reject(new Error('smtp timeout')), 15000);
+      });
+    },
+    async command(socketRef, line, expect) {
+      socketRef.write(`${line}\r\n`);
+      const lines = await this.readReply();
+      const code = Number((lines[lines.length - 1] || '').slice(0, 3));
+      if (expect && code !== expect) {
+        throw new Error(`smtp "${line.split(' ')[0]}" -> ${lines.join(' | ')}`);
+      }
+      return lines;
+    },
+  };
+}
+
+async function sendSupportEmail({ email, message, page }) {
+  if (!smtpConfigured()) return false;
+  const secure = CONFIG.smtpPort === 465;
+  let socket = secure
+    ? tls.connect({ host: CONFIG.smtpHost, port: CONFIG.smtpPort, servername: CONFIG.smtpHost })
+    : net.connect({ host: CONFIG.smtpHost, port: CONFIG.smtpPort });
+  await new Promise((resolve, reject) => {
+    socket.once('error', reject);
+    socket.once(secure ? 'secureConnect' : 'connect', resolve);
+  });
+  const session = smtpSession(socket);
+  try {
+    await session.readReply(); // greeting
+    let ehlo = await session.command(socket, `EHLO ${CONFIG.shopDomain || 'localhost'}`, 250);
+    if (!secure && ehlo.some((l) => /STARTTLS/i.test(l))) {
+      await session.command(socket, 'STARTTLS', 220);
+      socket = tls.connect({ socket, servername: CONFIG.smtpHost });
+      await new Promise((resolve, reject) => {
+        socket.once('error', reject);
+        socket.once('secureConnect', resolve);
+      });
+      // Rebind the session to the upgraded socket.
+      const upgraded = smtpSession(socket);
+      session.readReply = upgraded.readReply;
+      session.command = upgraded.command.bind(upgraded);
+      ehlo = await session.command(socket, `EHLO ${CONFIG.shopDomain || 'localhost'}`, 250);
+    }
+    await session.command(socket, 'AUTH LOGIN', 334);
+    await session.command(socket, Buffer.from(CONFIG.smtpUser).toString('base64'), 334);
+    await session.command(socket, Buffer.from(CONFIG.smtpPass).toString('base64'), 235);
+    await session.command(socket, `MAIL FROM:<${CONFIG.smtpFrom}>`, 250);
+    await session.command(socket, `RCPT TO:<${CONFIG.supportEmail}>`, 250);
+    await session.command(socket, 'DATA', 354);
+    const bodyText = [
+      `From: SFH Support <${CONFIG.smtpFrom}>`,
+      `To: ${CONFIG.supportEmail}`,
+      `Reply-To: ${email}`,
+      `Subject: Support request from the site chat`,
+      'Content-Type: text/plain; charset=utf-8',
+      '',
+      `From: ${email}`,
+      `Page: ${page || '(not given)'}`,
+      `Date: ${todayInShopTz()}`,
+      '',
+      message,
+      '',
+    ].join('\r\n');
+    await session.command(socket, `${bodyText}\r\n.`, 250);
+    socket.write('QUIT\r\n');
+    socket.end();
+    return true;
+  } catch (err) {
+    try { socket.destroy(); } catch { /* already gone */ }
+    console.error(`support email failed: ${err.message}`);
+    return false;
+  }
+}
+
+/* --- Support storage ---------------------------------------------------- */
+
+const SUPPORT_CREATE = `
+  mutation SfhSupportCreate($metaobject: MetaobjectCreateInput!) {
+    metaobjectCreate(metaobject: $metaobject) {
+      metaobject { id handle }
+      userErrors { field message }
+    }
+  }`;
+
+async function storeSupportRequest({ email, message, page }) {
+  const created = await adminGraphQL(SUPPORT_CREATE, {
+    metaobject: {
+      type: 'sfh_support',
+      fields: [
+        { key: 'email', value: email },
+        { key: 'message', value: message },
+        { key: 'date', value: todayInShopTz() },
+        { key: 'page', value: page || '' },
+      ],
+    },
+  });
+  assertNoUserErrors(created.metaobjectCreate, 'metaobjectCreate sfh_support');
+  return created.metaobjectCreate.metaobject.id;
+}
+
+/* --- News ---------------------------------------------------------------- */
+
+const NEWS_ARTICLES_QUERY = `
+  query SfhNewsArticles($id: ID!) {
+    blog(id: $id) {
+      handle
+      articles(first: 5, sortKey: PUBLISHED_AT, reverse: true) {
+        nodes { title handle publishedAt }
+      }
+    }
+  }`;
+
+async function latestNews() {
+  const data = await adminGraphQL(NEWS_ARTICLES_QUERY, { id: CONFIG.newsBlogId });
+  if (!data.blog) return { handle: 'news', articles: [] };
+  return {
+    handle: data.blog.handle || 'news',
+    articles: (data.blog.articles.nodes || []).map((a) => ({
+      title: a.title,
+      url: `/blogs/${data.blog.handle || 'news'}/${a.handle}`,
+      date: a.publishedAt ? String(a.publishedAt).slice(0, 10) : '',
+    })),
+  };
+}
+
+/* --- The chat handler ------------------------------------------------------ */
+
+async function handleChat(ctx, body) {
+  // Support submission: the client sends the collected details directly.
+  const supportEmail = cleanEmail(body.support_email);
+  const supportMessage = cleanText(body.support_message, 2000);
+  if (supportEmail && supportMessage) {
+    const page = cleanText(body.page, 300);
+    await storeSupportRequest({ email: supportEmail, message: supportMessage, page });
+    const emailed = await sendSupportEmail({ email: supportEmail, message: supportMessage, page });
+    return [
+      200,
+      {
+        ok: true,
+        intent: 'support',
+        stored: true,
+        emailed,
+        reply: emailed
+          ? 'Sent. Your message is stored and emailed to us. We read every one.'
+          : 'Stored. Your message is saved and we will read it in the admin. Nothing else is needed from you.',
+      },
+    ];
+  }
+  if (body.support_email || body.support_message) {
+    return [
+      400,
+      {
+        ok: false,
+        error: 'support_details_incomplete',
+        reply: 'I need both your email and what you need. Send both and I will pass it on.',
+      },
+    ];
+  }
+
+  const message = cleanText(body.message, 500);
+  if (!message) {
+    return [200, { ok: true, intent: 'help', reply: CHAT_HELP }];
+  }
+  const intent = classifyChat(message, body.mode);
+
+  if (intent === 'support') {
+    // A support message that already carries an email and a need is a
+    // submission; otherwise ask for the two pieces.
+    const emailMatch = message.match(/[^\s@]+@[^\s@]+\.[^\s@]{2,}/);
+    const email = emailMatch ? cleanEmail(emailMatch[0]) : null;
+    const need = email ? message.replace(emailMatch[0], '').replace(/^[\s:,.-]+|[\s:,.-]+$/g, '').trim() : '';
+    if (email && need.length >= 3) {
+      const page = cleanText(body.page, 300);
+      await storeSupportRequest({ email, message: need, page });
+      const emailed = await sendSupportEmail({ email, message: need, page });
+      return [
+        200,
+        {
+          ok: true,
+          intent: 'support',
+          stored: true,
+          emailed,
+          reply: emailed
+            ? 'Sent. Your message is stored and emailed to us. We read every one.'
+            : 'Stored. Your message is saved and we will read it in the admin. Nothing else is needed from you.',
+        },
+      ];
+    }
+    return [
+      200,
+      {
+        ok: true,
+        intent: 'support',
+        needs: 'support_details',
+        reply: 'Leave your email and what you need, and I will pass it on.',
+      },
+    ];
+  }
+
+  if (intent === 'protocol') {
+    const [status, payload] = await handleProtocolSearch(ctx, { problem: message });
+    if (status !== 200) return [status, payload];
+    const top = payload.results.slice(0, 3);
+    if (top.length === 0) {
+      return [
+        200,
+        {
+          ok: true,
+          intent: 'protocol',
+          results: [],
+          reply:
+            'No protocol matches that yet. You can suggest the study behind it on the Study Suggestions page.',
+          links: [{ label: 'Study Suggestions', url: '/pages/study-suggestions' }],
+        },
+      ];
+    }
+    const lines = top.map(
+      (r) => `${r.title}${r.worked_pct !== null && r.worked_pct !== undefined ? ` — worked for ${r.worked_pct}%` : ''}`
+    );
+    return [
+      200,
+      {
+        ok: true,
+        intent: 'protocol',
+        results: top,
+        reply: `Protocols that match:\n${lines.join('\n')}`,
+        links: top.map((r) => ({ label: r.title, url: r.url })),
+      },
+    ];
+  }
+
+  if (intent === 'research') {
+    const [status, payload] = await handleResearchSearch(ctx, { query: message });
+    if (status !== 200 || !payload.ok) {
+      return [
+        200,
+        {
+          ok: true,
+          intent: 'research',
+          results: [],
+          reply: 'The research databases did not answer just now. Try again in a moment.',
+          links: [{ label: 'Search Database', url: `/pages/papers?q=${encodeURIComponent(message)}` }],
+        },
+      ];
+    }
+    const top = payload.results.slice(0, 3);
+    const papersUrl = `/pages/papers?q=${encodeURIComponent(message)}`;
+    if (top.length === 0) {
+      return [
+        200,
+        {
+          ok: true,
+          intent: 'research',
+          results: [],
+          reply: 'No papers matched that. The full database search may find more.',
+          links: [{ label: 'Search Database', url: papersUrl }],
+        },
+      ];
+    }
+    const lines = top.map(
+      (r) => `${r.title} — ${r.journal || 'Journal not recorded'}${r.year ? `, ${r.year}` : ''} · ${r.strength}`
+    );
+    return [
+      200,
+      {
+        ok: true,
+        intent: 'research',
+        mode: payload.mode,
+        results: top,
+        reply: `Papers that match:\n${lines.join('\n')}`,
+        links: [
+          ...top.filter((r) => r.link).map((r) => ({ label: r.title, url: r.link })),
+          { label: 'See all results in the database', url: papersUrl },
+        ],
+      },
+    ];
+  }
+
+  if (intent === 'news') {
+    try {
+      const { articles } = await latestNews();
+      if (articles.length === 0) {
+        return [
+          200,
+          {
+            ok: true,
+            intent: 'news',
+            results: [],
+            reply: 'No stories yet. News starts at launch, one story a day.',
+            links: [{ label: 'News', url: '/pages/news' }],
+          },
+        ];
+      }
+      return [
+        200,
+        {
+          ok: true,
+          intent: 'news',
+          results: articles,
+          reply: `Latest news:\n${articles.map((a) => a.title).join('\n')}`,
+          links: articles.map((a) => ({ label: a.title, url: a.url })),
+        },
+      ];
+    } catch (err) {
+      console.error(`chat news: ${err.message}`);
+      return [
+        200,
+        {
+          ok: true,
+          intent: 'news',
+          results: [],
+          reply: 'I could not reach the news list just now. The News page has everything.',
+          links: [{ label: 'News', url: '/pages/news' }],
+        },
+      ];
+    }
+  }
+
+  return [200, { ok: true, intent: 'help', reply: CHAT_HELP }];
+}
+
 /* --- Public route guard -------------------------------------------------- */
 
 const publicHits = new Map();
@@ -1456,6 +1857,7 @@ function publicRateLimit(req) {
 const PUBLIC_ROUTES = {
   'research-search': handleResearchSearch,
   'protocol-search': handleProtocolSearch,
+  chat: handleChat,
 };
 
 const ROUTES = {

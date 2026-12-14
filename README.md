@@ -55,6 +55,7 @@ Failure: `{ "ok": false, "error": "<code>" }` with a matching HTTP status.
 | `/list-publish` | `{ "name", "public": true/false }` | Mirrors the member's named list into an `sfh_list` metaobject (handle `m<member id>-<slug>`) and sets it ACTIVE, or sets it DRAFT when `public` is false | `{ name, public, handle, url }` (`url` is `/pages/lists/<handle>` when public, else `null`) |
 | `/suggest` | `{ "title", "link" }` | Creates an `sfh_suggestion` metaobject (status ACTIVE, `vote_count` 0). Title is required and capped at 200 characters; the link (a URL or a DOI, stored as given) is optional and capped at 500 | `{ suggestion_id, id }` |
 | `/suggestion-vote` | `{ "suggestion_id", "on": true/false }` | Adds/removes the suggestion in the member's `sfh.suggestion_votes` metafield and moves the entry's `vote_count` field by one (never below 0) | `{ on, vote_count }` |
+| `/chat` | `{ "message", "mode"? }` or `{ "support_email", "support_message", "page"? }` | Support submissions create an `sfh_support` metaobject; everything else only reads | `{ intent, reply, links, results? }`; support answers add `{ stored, emailed }` (see Chat below) |
 | `/research-search` | `{ "query" }` | Nothing — reads the four public research APIs only | `{ query, mode, terms, results, sources }` (see Search below) |
 | `/protocol-search` | `{ "problem" }` (or `{ "query" }`) | Nothing — reads products and review counts | `{ query, results, total_protocols }` (see Search below) |
 | `/health` (GET) | — | — | `{ "ok": true }` |
@@ -154,6 +155,39 @@ Rules the service enforces, so the theme never has to be trusted:
   a `404 suggestion_not_found`.
 - Handles, names and text are validated and length-capped server-side.
 
+## Chat endpoint (public, no member identity)
+
+**`/chat` — the site assistant.** It answers only from the platform's
+own data — there is no external AI and nothing is generated. The
+message is classified by plain keyword rules (an optional `mode` of
+`protocol` / `research` / `news` / `support` overrides them):
+
+- **Protocol** questions run the protocol search and answer with the
+  top matches (name, Worked %, link). No match is stated plainly, with
+  a link to Study Suggestions.
+- **Research** questions run the research search and answer with the
+  top papers (title, journal/year, strength word, link), plus a link
+  to the papers page carrying the query.
+- **News** questions read the News blog's latest articles. While the
+  blog is empty the answer says so: no stories yet, news starts at
+  launch.
+- **Support** asks for the visitor's email and what they need. On
+  receipt — either as `{ "support_email", "support_message", "page"? }`
+  or inside one message that carries both — the request is **stored
+  as an `sfh_support` metaobject** (readable in Admin → Content →
+  Metaobjects → Support Request) and, **only when the SMTP env vars
+  are set**, emailed to `letters@studyforahead.com`. The response
+  carries `{ "stored": true, "emailed": true/false }` and the reply
+  text never claims an email was sent when it was not.
+- Anything else gets the short help answer listing the three topics
+  and Support.
+
+Mail env vars (all four required for the email leg): `SMTP_HOST`,
+`SMTP_PORT` (default 587, STARTTLS when offered; 465 = implicit TLS),
+`SMTP_USER`, `SMTP_PASS`, `SMTP_FROM`. `SUPPORT_EMAIL` overrides the
+destination (default `letters@studyforahead.com`). Sending is a small
+built-in SMTP client — the service still has no dependencies.
+
 ## Where the data lives (already created in Shopify, 2026-12-13)
 
 - Metaobject definition **Protocol Comment** (`sfh_comment`):
@@ -178,6 +212,10 @@ Rules the service enforces, so the theme never has to be trusted:
   onlineStore capability with urlHandle `lists`, so an ACTIVE entry is
   a web page at `/pages/lists/<entry handle>` rendered by the theme's
   `metaobject/sfh_list` template. Written by `/list-publish`.
+- Metaobject definition **Support Request** (`sfh_support`):
+  `email`, `message`, `date`, `page`. Admin-only (storefront access
+  NONE, not publishable) — written by `/chat`'s support flow, read in
+  Admin → Content → Metaobjects.
 - Metaobject definition **Study Suggestion** (`sfh_suggestion`):
   `title`, `link`, `member_id`, `member_name`, `vote_count`
   (integer, starts 0, moved by `/suggestion-vote`), `date`.
