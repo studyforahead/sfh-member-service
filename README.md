@@ -1,10 +1,14 @@
 # SFH Member Service
 
-The write half of the STUDY FOR A HEAD protocol platform. Shopify themes can
+The write half of the STUDY FOR A HEAD protocol platform, and the engine
+room for its two searches. Shopify themes can
 read member data but cannot write it, so the member actions — To run,
-Like, Write a review, member lists — are posted to this small
+Like, Write a review, member lists, follows, publishing a list — are posted to this small
 service, which writes them into Shopify's own data layer through the Admin
-GraphQL API. Reviews are open to every signed-in member right away: there is
+GraphQL API. The same service answers the platform's two public searches —
+`/research-search` over PubMed, Europe PMC, Semantic Scholar and OpenAlex,
+and `/protocol-search` over the store's own protocols (see "Search
+endpoints" below). Reviews are open to every signed-in member right away: there is
 no tracking gate, and reviews carry no days count (changed 2026-12-13: the
 review form no longer asks for days, and the service neither requires,
 validates nor stores one). The Completed list on the Lists page is derived
@@ -47,7 +51,59 @@ Failure: `{ "ok": false, "error": "<code>" }` with a matching HTTP status.
 | `/list-add` | `{ "name", "protocol_handle", "protocol_title" }` | Adds the protocol to the member's named list in `sfh.lists`, creating the list with the protocol in it when the member has no list by that name yet (the protocol page picker's one call, for both existing lists and its "New list" field) | `{ name, on, created, already }` |
 | `/comment` | `{ "review_id", "protocol_handle", "text" }` | Creates an `sfh_comment` metaobject (status ACTIVE) on the named review, after checking the review exists and belongs to that protocol | `{ comment_id }` |
 | `/review-like` | `{ "review_id", "on": true/false }` | Adds/removes the review in the member's `sfh.review_likes` metafield and moves the review's `like_count` field by one (never below 0) | `{ on, like_count }` |
+| `/follow` | `{ "member_id", "on": true/false }` | Adds/removes the member in the caller's `sfh.following` metafield and creates/deletes the matching `sfh_follow` metaobject (the public index profiles count followers and following from) | `{ on }` |
+| `/list-publish` | `{ "name", "public": true/false }` | Mirrors the member's named list into an `sfh_list` metaobject (handle `m<member id>-<slug>`) and sets it ACTIVE, or sets it DRAFT when `public` is false | `{ name, public, handle, url }` (`url` is `/pages/lists/<handle>` when public, else `null`) |
+| `/suggest` | `{ "title", "link" }` | Creates an `sfh_suggestion` metaobject (status ACTIVE, `vote_count` 0). Title is required and capped at 200 characters; the link (a URL or a DOI, stored as given) is optional and capped at 500 | `{ suggestion_id, id }` |
+| `/suggestion-vote` | `{ "suggestion_id", "on": true/false }` | Adds/removes the suggestion in the member's `sfh.suggestion_votes` metafield and moves the entry's `vote_count` field by one (never below 0) | `{ on, vote_count }` |
+| `/research-search` | `{ "query" }` | Nothing — reads the four public research APIs only | `{ query, mode, terms, results, sources }` (see Search below) |
+| `/protocol-search` | `{ "problem" }` (or `{ "query" }`) | Nothing — reads products and review counts | `{ query, results, total_protocols }` (see Search below) |
 | `/health` (GET) | — | — | `{ "ok": true }` |
+
+## Search endpoints (public, no member identity)
+
+The two front doors of the platform run through this service too, behind
+the same app proxy (`/apps/sfh-member/research-search` and
+`/apps/sfh-member/protocol-search`). Search serves visitors as well as
+members, so these routes take **no identity** — but the request still
+arrives through Shopify's proxy, so its signature is verified exactly as
+for member writes, and the routes are rate limited (40 requests per
+minute per caller, then `429 rate_limited`).
+
+**`/research-search` — the Research Database.** Queries the free public
+APIs of PubMed (NCBI E-utilities), Europe PMC, Semantic Scholar and
+OpenAlex in parallel with the query's key terms, merges the records and
+dedupes them by DOI (falling back to normalised title). Each result
+carries `title`, `authors`, `journal`, `year`, `doi`, `link`, a
+sensibly truncated `abstract`, the `sources` that surfaced it, and a
+study-design classification on the platform's strength scale, derived
+from the record's own publication-type metadata (the same mapping as
+the protocol page's Study Conditions scale): Meta-analysis →
+**Strongest**, Randomised controlled trial → **Strong**, Controlled
+trial / observational → **Moderate**, Case report / review / other /
+unrecorded → **Weak**. Every result states its basis in
+`strength_basis` ("Classified from the record's publication type: …") —
+the label is a classification of the record, not a verdict on the
+paper. Results are ordered by relevance across the sources first, then
+strength, then year. The response's `sources` map reports each API as
+`ok` or `error`; a source that fails never fails the search unless all
+four do (`502 sources_unavailable`). When the query reads as a claim
+(five or more words, or a claim verb), the response carries
+`mode: "claim"` and the theme presents the results as the candidate
+papers behind the claim, abstracts shown, so the claim can be checked
+against what the papers say. The service never states a verdict on a
+claim.
+
+**`/protocol-search` — Run Protocols.** Reads the protocols that exist
+as products on the store through the Admin API (title, handle,
+description, tags and `sfh` metafields, including `sfh.worked_pct`),
+counts each protocol's `sfh_review` entries, and ranks matches against
+the problem text: keyword matches score title ×3, tags/topics ×2,
+description and claim/summary text ×1; ties break by `worked_pct`, then
+review count, then title. The catalogue is cached for 60 seconds. Each
+result carries `title`, `handle`, `url`, `worked_pct` (null when the
+metafield is unset), `review_count` and the `matched` terms. A problem
+nothing matches returns an empty `results` list — the theme says so
+plainly. Nothing is padded and nothing is invented.
 
 Rules the service enforces, so the theme never has to be trusted:
 
@@ -74,6 +130,28 @@ Rules the service enforces, so the theme never has to be trusted:
   case-insensitively (the same rule as `/list-create`'s duplicate check),
   and adding a protocol that is already in the list is a no-op that writes
   nothing and answers `already: true`.
+- **Follows are written in two places, together.** `/follow` keeps the
+  caller's `sfh.following` metafield (their own record) and one
+  `sfh_follow` metaobject per relation in step. The metaobject index is
+  what makes follower/following counts possible: a customer metafield
+  can only be read for its own owner, so the profile page counts the
+  PUBLIC_READ `sfh_follow` entries instead. Re-following or un-following
+  twice changes nothing the second time; following yourself is refused
+  (`cannot_follow_self`) and a member id that is not a customer is a
+  `404 member_not_found`.
+- **Public lists are mirrors.** `/list-publish` copies the member's list
+  into an `sfh_list` metaobject at publish time; later edits to the list
+  reach the public page when the member publishes again (the Lists page
+  toggle re-publishes). Items are mirrored as one string, entries joined
+  by `|`, each `<protocol handle>~<protocol title>`. Unpublishing sets
+  the entry DRAFT — the web page and storefront reads stop, the mirror
+  is kept — and re-publishing refreshes it and sets it ACTIVE again.
+- **Suggestion votes move once per member.** Same rule as review likes:
+  re-voting or un-voting twice changes nothing the second time, and
+  the count never drops below 0. Suggestions are named by their
+  numeric metaobject id; a full GID is accepted and normalised. A
+  suggestion id that does not resolve to an `sfh_suggestion` entry is
+  a `404 suggestion_not_found`.
 - Handles, names and text are validated and length-capped server-side.
 
 ## Where the data lives (already created in Shopify, 2026-12-13)
@@ -89,9 +167,25 @@ Rules the service enforces, so the theme never has to be trusted:
   field; nothing writes it any more.)
   Storefront access PUBLIC_READ, publishable — this is what the theme's
   Reviews block renders.
+- Metaobject definition **Protocol Follow** (`sfh_follow`):
+  `follower_id`, `follower_name`, `followee_id`, `followee_name`,
+  `date`. Storefront access PUBLIC_READ, publishable. One entry per
+  follow relation, written and deleted by `/follow`; this is the index
+  the member profile page counts followers and following from.
+- Metaobject definition **Public Protocol List** (`sfh_list`):
+  `owner_id`, `owner_name`, `name`, `items` (the mirrored items
+  string), `date`. Storefront access PUBLIC_READ, publishable, and the
+  onlineStore capability with urlHandle `lists`, so an ACTIVE entry is
+  a web page at `/pages/lists/<entry handle>` rendered by the theme's
+  `metaobject/sfh_list` template. Written by `/list-publish`.
+- Metaobject definition **Study Suggestion** (`sfh_suggestion`):
+  `title`, `link`, `member_id`, `member_name`, `vote_count`
+  (integer, starts 0, moved by `/suggestion-vote`), `date`.
+  Storefront access PUBLIC_READ, publishable — this is what the
+  Study Suggestions board renders, sorted by `vote_count`.
 - Customer metafield definitions (namespace `sfh`, type `json`,
   storefront PUBLIC_READ): `run_log`, `to_run`, `likes`, `lists`,
-  `review_likes`.
+  `review_likes`, `following`, `suggestion_votes`.
   (`run_log` is legacy: the definition still exists, but nothing reads
   or writes it since `/track` was retired on 2026-12-13. The Lists
   page's Completed block is derived from the member's own reviews.)

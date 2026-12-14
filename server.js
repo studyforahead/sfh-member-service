@@ -26,6 +26,19 @@
  *       liked review ids in the sfh.review_likes customer metafield
  *   - Like counts and the Worked percentage:
  *       product metafields sfh.like_count / sfh.worked_pct
+ *   - Follows: the follower's sfh.following customer metafield (a JSON
+ *       array of member ids) plus one sfh_follow metaobject per
+ *       relation (PUBLIC_READ) — the public index the theme counts
+ *       followers and following from, since a member's customer
+ *       metafields can only be read for that member
+ *   - Public lists: an sfh_list metaobject per published list
+ *       (PUBLIC_READ, with a web page at /pages/lists/<handle>),
+ *       mirrored from the member's sfh.lists entry while it is public
+ *   - Study suggestions: sfh_suggestion metaobjects (PUBLIC_READ)
+ *       written by /suggest. One upvote per member, tracked in the
+ *       member's sfh.suggestion_votes metafield, with the running
+ *       count on the entry's vote_count field, moved by
+ *       /suggestion-vote
  *
  * No dependencies. Node >= 18 (global fetch). Run: npm start
  */
@@ -216,7 +229,12 @@ async function writeCustomerField(customerGid, key, value) {
  *   to_run  : [{ "p": "<product handle>", "t": "<title>" }]
  *   likes   : ["<product handle>", ...]
  *   review_likes : ["<review numeric id>", ...]
+ *   suggestion_votes : ["<suggestion numeric id>", ...]
  *   lists   : [{ "name": "<list name>", "items": [{ "p": ..., "t": ... }] }]
+ *   following : ["<member id>", ...] — written by /follow, together
+ *             with the sfh_follow metaobject index the profiles count
+ *             from. Public lists are NOT stored here: /list-publish
+ *             mirrors a list into an sfh_list metaobject while public.
  */
 const asArray = (v) => (Array.isArray(v) ? v : []);
 
@@ -567,6 +585,879 @@ async function handleListAdd(ctx, body) {
   return [200, { ok: true, name: list.name, on: true, created, already: has }];
 }
 
+/* ------------------------------------------------------------------ */
+/* Following                                                           */
+/* ------------------------------------------------------------------ */
+
+const FOLLOW_RELATIONS = `
+  query SfhFollowRelations($type: String!, $first: Int!, $after: String) {
+    metaobjects(type: $type, first: $first, after: $after) {
+      nodes {
+        id
+        followerId: field(key: "follower_id") { value }
+        followeeId: field(key: "followee_id") { value }
+      }
+      pageInfo { hasNextPage endCursor }
+    }
+  }`;
+
+const METAOBJECT_DELETE = `
+  mutation SfhMetaobjectDelete($id: ID!) {
+    metaobjectDelete(id: $id) {
+      deletedId
+      userErrors { field message }
+    }
+  }`;
+
+function cleanMemberId(v) {
+  const s = typeof v === 'number' ? String(v) : typeof v === 'string' ? v.trim() : '';
+  return /^\d{1,20}$/.test(s) ? s : null;
+}
+
+function memberDisplayName(customer) {
+  return [customer.firstName, customer.lastName].filter(Boolean).join(' ').trim() || 'Member';
+}
+
+async function findFollowRelations(followerId, followeeId) {
+  const matches = [];
+  let after = null;
+  let hasNext = true;
+  while (hasNext) {
+    const data = await adminGraphQL(FOLLOW_RELATIONS, {
+      type: 'sfh_follow',
+      first: 100,
+      after,
+    });
+    for (const node of data.metaobjects.nodes) {
+      if (
+        node.followerId &&
+        node.followerId.value === followerId &&
+        node.followeeId &&
+        node.followeeId.value === followeeId
+      ) {
+        matches.push(node.id);
+      }
+    }
+    hasNext = data.metaobjects.pageInfo.hasNextPage;
+    after = data.metaobjects.pageInfo.endCursor;
+  }
+  return matches;
+}
+
+async function handleFollow(ctx, body) {
+  const targetId = cleanMemberId(body.member_id);
+  if (!targetId) return [400, { ok: false, error: 'bad_member_id' }];
+  if (typeof body.on !== 'boolean') return [400, { ok: false, error: 'on_required' }];
+  const on = body.on;
+  const myId = String(ctx.customerId);
+  if (targetId === myId) return [400, { ok: false, error: 'cannot_follow_self' }];
+  const me = await readCustomer(ctx.customerGid);
+  const following = asArray(me.fields.following)
+    .map(String)
+    .filter((x) => /^\d{1,20}$/.test(x));
+  const has = following.includes(targetId);
+  const relations = await findFollowRelations(myId, targetId);
+  // Already in the wanted state on both stores: nothing to write.
+  if (on === has && (on ? relations.length > 0 : relations.length === 0)) {
+    return [200, { ok: true, on }];
+  }
+  if (on) {
+    let target;
+    try {
+      target = await readCustomer(`gid://shopify/Customer/${targetId}`);
+    } catch {
+      return [404, { ok: false, error: 'member_not_found' }];
+    }
+    if (relations.length === 0) {
+      const created = await adminGraphQL(REVIEW_CREATE, {
+        metaobject: {
+          type: 'sfh_follow',
+          capabilities: { publishable: { status: 'ACTIVE' } },
+          fields: [
+            { key: 'follower_id', value: myId },
+            { key: 'follower_name', value: memberDisplayName(me.customer) },
+            { key: 'followee_id', value: targetId },
+            { key: 'followee_name', value: memberDisplayName(target.customer) },
+            { key: 'date', value: todayInShopTz() },
+          ],
+        },
+      });
+      assertNoUserErrors(created.metaobjectCreate, 'metaobjectCreate sfh_follow');
+    }
+    if (!has) {
+      following.push(targetId);
+      await writeCustomerField(ctx.customerGid, 'following', following);
+    }
+  } else {
+    for (const id of relations) {
+      const deleted = await adminGraphQL(METAOBJECT_DELETE, { id });
+      assertNoUserErrors(deleted.metaobjectDelete, 'metaobjectDelete sfh_follow');
+    }
+    if (has) {
+      await writeCustomerField(
+        ctx.customerGid,
+        'following',
+        following.filter((x) => x !== targetId)
+      );
+    }
+  }
+  return [200, { ok: true, on }];
+}
+
+/* ------------------------------------------------------------------ */
+/* Public lists                                                        */
+/* ------------------------------------------------------------------ */
+
+// A public list is mirrored into an sfh_list metaobject whose handle is
+// derived from the owner id and the list name, so the service can find
+// it again without storing anything: m<owner id>-<slug>. The definition
+// has the onlineStore capability (urlHandle "lists"), so an ACTIVE
+// entry is a web page at /pages/lists/<handle> for any visitor.
+// Unpublishing sets the entry DRAFT: the page goes away and storefront
+// reads stop returning it, but the mirror is kept for a re-publish.
+// Items are mirrored as one string, entries joined by "|", each entry
+// "<protocol handle>~<protocol title>" — the same encoding the theme
+// already splits on for its Completed block.
+function slugifyListName(name) {
+  const s = String(name)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 60);
+  return s || 'list';
+}
+
+function listEntryHandle(customerId, name) {
+  return `m${customerId}-${slugifyListName(name)}`;
+}
+
+function encodeListItems(items) {
+  return asArray(items)
+    .filter((e) => e && e.p)
+    .map((e) => `${e.p}~${cleanTitle(e.t)}`)
+    .join('|');
+}
+
+const LIST_BY_HANDLE = `
+  query SfhListByHandle($handle: MetaobjectHandleInput!) {
+    metaobjectByHandle(handle: $handle) {
+      id
+      handle
+    }
+  }`;
+
+async function handleListPublish(ctx, body) {
+  const name = cleanText(body.name, 80);
+  if (!name) return [400, { ok: false, error: 'name_required' }];
+  if (typeof body.public !== 'boolean') return [400, { ok: false, error: 'public_required' }];
+  const wantPublic = body.public;
+  const { customer, fields } = await readCustomer(ctx.customerGid);
+  const lists = asArray(fields.lists).filter((l) => l && l.name);
+  const list = lists.find((l) => l.name.toLowerCase() === name.toLowerCase());
+  if (!list) return [404, { ok: false, error: 'list_not_found' }];
+  const handle = listEntryHandle(ctx.customerId, list.name);
+  const found = await adminGraphQL(LIST_BY_HANDLE, {
+    handle: { type: 'sfh_list', handle },
+  });
+  const existing = found.metaobjectByHandle;
+  if (wantPublic) {
+    const listFields = [
+      { key: 'owner_id', value: String(ctx.customerId) },
+      { key: 'owner_name', value: memberDisplayName(customer) },
+      { key: 'name', value: list.name },
+      { key: 'items', value: encodeListItems(list.items) },
+      { key: 'date', value: todayInShopTz() },
+    ];
+    if (existing) {
+      const updated = await adminGraphQL(METAOBJECT_FIELDS_UPDATE, {
+        id: existing.id,
+        metaobject: {
+          fields: listFields,
+          capabilities: { publishable: { status: 'ACTIVE' } },
+        },
+      });
+      assertNoUserErrors(updated.metaobjectUpdate, 'metaobjectUpdate sfh_list');
+    } else {
+      const created = await adminGraphQL(REVIEW_CREATE, {
+        metaobject: {
+          type: 'sfh_list',
+          handle,
+          capabilities: { publishable: { status: 'ACTIVE' } },
+          fields: listFields,
+        },
+      });
+      assertNoUserErrors(created.metaobjectCreate, 'metaobjectCreate sfh_list');
+    }
+    return [200, { ok: true, name: list.name, public: true, handle, url: `/pages/lists/${handle}` }];
+  }
+  if (existing) {
+    const updated = await adminGraphQL(METAOBJECT_FIELDS_UPDATE, {
+      id: existing.id,
+      metaobject: { capabilities: { publishable: { status: 'DRAFT' } } },
+    });
+    assertNoUserErrors(updated.metaobjectUpdate, 'metaobjectUpdate sfh_list unpublish');
+  }
+  return [200, { ok: true, name: list.name, public: false, handle, url: null }];
+}
+
+/* ------------------------------------------------------------------ */
+/* Study suggestions                                                   */
+/* ------------------------------------------------------------------ */
+
+// Suggestions are named by their numeric metaobject id (the theme
+// sends metaobject.system.id). A full GID is accepted and normalised.
+function cleanMetaobjectId(v) {
+  const s = typeof v === 'number' ? String(v) : typeof v === 'string' ? v.trim() : '';
+  const m = s.match(/^gid:\/\/shopify\/Metaobject\/(\d+)$/);
+  if (m) return m[1];
+  return /^\d{1,20}$/.test(s) ? s : null;
+}
+
+const SUGGESTION_BY_ID = `
+  query SfhSuggestionById($id: ID!) {
+    metaobject(id: $id) {
+      id
+      type
+      voteCount: field(key: "vote_count") { value }
+    }
+  }`;
+
+async function handleSuggest(ctx, body) {
+  const title = cleanText(body.title, 200);
+  if (!title) return [400, { ok: false, error: 'title_required' }];
+  // The link is stored as given — a URL or a DOI. It is optional and
+  // length-capped; the board links a bare DOI through doi.org.
+  const link = cleanText(body.link, 500);
+  const { customer } = await readCustomer(ctx.customerGid);
+  const created = await adminGraphQL(REVIEW_CREATE, {
+    metaobject: {
+      type: 'sfh_suggestion',
+      capabilities: { publishable: { status: 'ACTIVE' } },
+      fields: [
+        { key: 'title', value: title },
+        { key: 'link', value: link },
+        { key: 'member_id', value: String(ctx.customerId) },
+        { key: 'member_name', value: memberDisplayName(customer) },
+        { key: 'vote_count', value: '0' },
+        { key: 'date', value: todayInShopTz() },
+      ],
+    },
+  });
+  assertNoUserErrors(created.metaobjectCreate, 'metaobjectCreate sfh_suggestion');
+  const gid = created.metaobjectCreate.metaobject.id;
+  return [200, { ok: true, suggestion_id: gid, id: cleanMetaobjectId(gid) }];
+}
+
+async function handleSuggestionVote(ctx, body) {
+  const suggestionId = cleanMetaobjectId(body.suggestion_id);
+  if (!suggestionId) return [400, { ok: false, error: 'bad_suggestion_id' }];
+  if (typeof body.on !== 'boolean') return [400, { ok: false, error: 'on_required' }];
+  const on = body.on;
+  const data = await adminGraphQL(SUGGESTION_BY_ID, {
+    id: `gid://shopify/Metaobject/${suggestionId}`,
+  });
+  const suggestion = data.metaobject;
+  if (!suggestion || suggestion.type !== 'sfh_suggestion') {
+    return [404, { ok: false, error: 'suggestion_not_found' }];
+  }
+  const current = suggestion.voteCount ? Number(suggestion.voteCount.value || 0) || 0 : 0;
+  const { fields } = await readCustomer(ctx.customerGid);
+  const voted = asArray(fields.suggestion_votes).map(String);
+  const has = voted.includes(suggestionId);
+  if (on === has) return [200, { ok: true, on, vote_count: current }];
+  const next = on ? [...voted, suggestionId] : voted.filter((x) => x !== suggestionId);
+  const count = Math.max(0, current + (on ? 1 : -1));
+  await writeCustomerField(ctx.customerGid, 'suggestion_votes', next);
+  const updated = await adminGraphQL(METAOBJECT_FIELDS_UPDATE, {
+    id: `gid://shopify/Metaobject/${suggestionId}`,
+    metaobject: { fields: [{ key: 'vote_count', value: String(count) }] },
+  });
+  assertNoUserErrors(updated.metaobjectUpdate, 'metaobjectUpdate sfh_suggestion vote_count');
+  return [200, { ok: true, on, vote_count: count }];
+}
+
+/* ------------------------------------------------------------------ */
+/* Search engines (public — no member identity)                        */
+/*                                                                     */
+/* The two front doors of the platform, behind the same app proxy:     */
+/*   /research-search — the Research Database. Queries the free        */
+/*     public APIs of PubMed, Europe PMC, Semantic Scholar and         */
+/*     OpenAlex, merges and dedupes the records, and classifies each   */
+/*     paper's study design from its publication-type metadata onto    */
+/*     the platform's strength scale.                                  */
+/*   /protocol-search — Run Protocols. Searches the protocols that     */
+/*     exist as products on the store and ranks them against the       */
+/*     problem text.                                                   */
+/* Search is public (the squares and the header search serve visitors  */
+/* too), so these routes take no identity — but the request still      */
+/* arrives through Shopify's proxy, so its signature is verified       */
+/* exactly as for member writes, and the routes are rate limited.      */
+/* Nothing is cached across requests except the protocol catalogue     */
+/* (60 seconds) and nothing is invented: a source that fails is        */
+/* reported in the response's sources map, and a search with no        */
+/* matches returns an empty result list.                               */
+/* ------------------------------------------------------------------ */
+
+async function fetchRawText(url, { timeoutMs = 9000, retries = 1 } = {}) {
+  let lastErr = null;
+  for (let i = 0; i <= retries; i++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, {
+        signal: ctrl.signal,
+        headers: {
+          'User-Agent': 'SFH-Research-Search/1.0 (studyforahead.com)',
+          Accept: 'application/json, text/xml, */*',
+        },
+      });
+      clearTimeout(timer);
+      if (res.status === 429 || res.status >= 500) {
+        lastErr = new Error(`HTTP ${res.status}`);
+        await new Promise((r) => setTimeout(r, 1200 * (i + 1)));
+        continue;
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return await res.text();
+    } catch (err) {
+      clearTimeout(timer);
+      lastErr = err;
+      if (i < retries) await new Promise((r) => setTimeout(r, 800 * (i + 1)));
+    }
+  }
+  throw lastErr || new Error('fetch failed');
+}
+
+async function fetchJson(url, opts) {
+  return JSON.parse(await fetchRawText(url, opts));
+}
+
+/* --- Study design classification ---------------------------------- */
+/* The platform's strength scale, from the study design recorded in   */
+/* the paper's own metadata (the same mapping the protocol page's     */
+/* Study Conditions scale uses):                                      */
+/*   Meta-analysis                -> Strongest                        */
+/*   Randomised controlled trial  -> Strong                           */
+/*   Controlled trial / observational -> Moderate                     */
+/*   Case report / review / other / unrecorded -> Weak                */
+
+const STRENGTH_ORDER = { Weak: 1, Moderate: 2, Strong: 3, Strongest: 4 };
+
+function classifyDesign(types) {
+  let best = null;
+  for (const raw of types || []) {
+    const t = String(raw).toLowerCase();
+    let s = 'Weak';
+    if (/meta[-\s]?analysis|metaanalysis/.test(t)) s = 'Strongest';
+    else if (/randomi[sz]ed controlled trial/.test(t)) s = 'Strong';
+    else if (
+      /controlled clinical trial|controlled trial|clinical trial|observational|cohort|case-control|cross-sectional|prospective studies|retrospective studies|comparative study/.test(t)
+    ) {
+      s = 'Moderate';
+    }
+    if (!best || STRENGTH_ORDER[s] > STRENGTH_ORDER[best.strength]) {
+      best = { strength: s, basisType: String(raw) };
+    }
+  }
+  if (!best) return { strength: 'Weak', basisType: null };
+  return best;
+}
+
+/* --- Query handling ------------------------------------------------ */
+
+const SEARCH_STOPWORDS = new Set(
+  ('the a an of to in on for and or is are was were be been being does do did can could will would ' +
+    'you your it its that this with from by at as if than then so such into over under after before ' +
+    'during per vs study studies research show shows showed claim claims says said really actually just ' +
+    'what when where which who whom why how any all each more most other some no not only also')
+    .split(' ')
+);
+
+function keyTerms(query) {
+  const seen = new Set();
+  const terms = [];
+  for (const w of String(query).toLowerCase().split(/[^a-z0-9]+/)) {
+    if (w.length >= 3 && !SEARCH_STOPWORDS.has(w) && !seen.has(w)) {
+      seen.add(w);
+      terms.push(w);
+    }
+  }
+  return terms.slice(0, 8);
+}
+
+const CLAIM_MARKERS =
+  /\b(makes?|causes?|caused|improves?|improved|reduces?|reduced|increases?|increased|helps?|boosts?|prevents?|cures?|leads?\s+to)\b/i;
+
+function truncateAbstract(text) {
+  const t = String(text || '').replace(/\s+/g, ' ').trim();
+  if (t.length <= 700) return t;
+  const cut = t.slice(0, 700);
+  const lastSpace = cut.lastIndexOf(' ');
+  return `${cut.slice(0, lastSpace > 0 ? lastSpace : 700)}…`;
+}
+
+function cleanAuthors(list) {
+  const names = (list || []).map((a) => String(a || '').trim()).filter(Boolean);
+  return { authors: names.slice(0, 8), authors_more: names.length > 8 };
+}
+
+/* --- PubMed (NCBI E-utilities) ------------------------------------- */
+
+function xmlUnescape(s) {
+  return s
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (m, n) => String.fromCharCode(Number(n)))
+    .replace(/&amp;/g, '&');
+}
+
+function xmlClean(s) {
+  return xmlUnescape(String(s).replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+}
+
+function xmlFirst(block, tag) {
+  const m = block.match(new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`));
+  return m ? xmlClean(m[1]) : '';
+}
+
+function xmlAll(block, tag) {
+  const out = [];
+  const re = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`, 'g');
+  let m;
+  while ((m = re.exec(block)) !== null) out.push(m[1]);
+  return out;
+}
+
+async function searchPubMed(terms) {
+  const esearch = await fetchJson(
+    'https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&retmode=json&retmax=12&sort=relevance&term=' +
+      encodeURIComponent(terms)
+  );
+  const ids = (esearch.esearchresult && esearch.esearchresult.idlist) || [];
+  if (ids.length === 0) return [];
+  const xml = await fetchRawText(
+    'https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pubmed&retmode=xml&id=' +
+      ids.join(',')
+  );
+  const records = [];
+  for (const block of xmlAll(xml, 'PubmedArticle')) {
+    const title = xmlFirst(block, 'ArticleTitle');
+    if (!title) continue;
+    const authors = xmlAll(block, 'Author').map((a) => {
+      const last = xmlFirst(a, 'LastName');
+      const init = xmlFirst(a, 'Initials');
+      return [last, init].filter(Boolean).join(' ');
+    });
+    const abstractParts = [];
+    const absRe = /<AbstractText(?:\s([^>]*))?>([\s\S]*?)<\/AbstractText>/g;
+    let absM;
+    while ((absM = absRe.exec(block)) !== null) {
+      const labelM = (absM[1] || '').match(/Label="([^"]*)"/);
+      const text = xmlClean(absM[2]);
+      if (text) abstractParts.push(labelM ? `${labelM[1]}: ${text}` : text);
+    }
+    const journalBlock = (block.match(/<Journal>([\s\S]*?)<\/Journal>/) || [])[1] || '';
+    const journal = xmlFirst(journalBlock, 'Title') || xmlFirst(journalBlock, 'ISOAbbreviation');
+    const pubDateBlock = (block.match(/<PubDate>([\s\S]*?)<\/PubDate>/) || [])[1] || '';
+    let year = xmlFirst(pubDateBlock, 'Year');
+    if (!year) {
+      const md = xmlFirst(pubDateBlock, 'MedlineDate');
+      const ym = md.match(/\d{4}/);
+      year = ym ? ym[0] : '';
+    }
+    const doiM =
+      block.match(/<ELocationID[^>]*EIdType="doi"[^>]*>([^<]+)<\/ELocationID>/) ||
+      block.match(/<ArticleId[^>]*IdType="doi"[^>]*>([^<]+)<\/ArticleId>/);
+    const pmidM = block.match(/<PMID[^>]*>(\d+)<\/PMID>/);
+    const doi = doiM ? xmlClean(doiM[1]) : '';
+    records.push({
+      title,
+      ...cleanAuthors(authors),
+      journal,
+      year: year ? Number(year) || year : null,
+      doi,
+      link: doi
+        ? `https://doi.org/${doi}`
+        : pmidM
+          ? `https://pubmed.ncbi.nlm.nih.gov/${pmidM[1]}/`
+          : '',
+      abstract: truncateAbstract(abstractParts.join(' ')),
+      types: xmlAll(block, 'PublicationType').map(xmlClean),
+      source: 'PubMed',
+    });
+  }
+  return records;
+}
+
+/* --- Europe PMC ----------------------------------------------------- */
+
+async function searchEuropePmc(terms) {
+  const data = await fetchJson(
+    'https://www.ebi.ac.uk/europepmc/webservices/rest/search?format=json&resultType=core&pageSize=12&query=' +
+      encodeURIComponent(terms)
+  );
+  const list = (data.resultList && data.resultList.result) || [];
+  return list
+    .filter((r) => r && r.title)
+    .map((r) => {
+      const authors =
+        r.authorList && r.authorList.author
+          ? r.authorList.author.map((a) => a.fullName)
+          : String(r.authorString || '').split(',').map((s) => s.trim());
+      const doi = r.doi || '';
+      return {
+        title: String(r.title).replace(/\s+/g, ' ').trim(),
+        ...cleanAuthors(authors),
+        journal: (r.journalInfo && r.journalInfo.journal && r.journalInfo.journal.title) || '',
+        year: r.pubYear ? Number(r.pubYear) || r.pubYear : null,
+        doi,
+        link: doi
+          ? `https://doi.org/${doi}`
+          : r.id
+            ? `https://europepmc.org/article/MED/${r.id}`
+            : '',
+        abstract: truncateAbstract(xmlClean(r.abstractText || '')),
+        types: (r.pubTypeList && r.pubTypeList.pubType) || [],
+        source: 'Europe PMC',
+      };
+    });
+}
+
+/* --- Semantic Scholar ------------------------------------------------ */
+
+async function searchSemanticScholar(terms) {
+  const data = await fetchJson(
+    'https://api.semanticscholar.org/graph/v1/paper/search?limit=12&fields=title,authors,year,abstract,externalIds,venue,publicationTypes,url&query=' +
+      encodeURIComponent(terms),
+    { retries: 2 }
+  );
+  const list = data.data || [];
+  return list
+    .filter((p) => p && p.title)
+    .map((p) => {
+      const doi = (p.externalIds && p.externalIds.DOI) || '';
+      return {
+        title: String(p.title).replace(/\s+/g, ' ').trim(),
+        ...cleanAuthors((p.authors || []).map((a) => a.name)),
+        journal: p.venue || '',
+        year: p.year || null,
+        doi,
+        link: doi ? `https://doi.org/${doi}` : p.url || '',
+        abstract: truncateAbstract(p.abstract || ''),
+        types: p.publicationTypes || [],
+        source: 'Semantic Scholar',
+      };
+    });
+}
+
+/* --- OpenAlex --------------------------------------------------------- */
+
+function openAlexAbstract(work) {
+  const idx = work.abstract_inverted_index;
+  if (!idx) return '';
+  const positions = [];
+  for (const [word, places] of Object.entries(idx)) {
+    for (const pos of places) positions[pos] = word;
+  }
+  return positions.filter(Boolean).join(' ');
+}
+
+async function searchOpenAlex(terms) {
+  const data = await fetchJson(
+    'https://api.openalex.org/works?per-page=12&mailto=letters@studyforahead.com&search=' +
+      encodeURIComponent(terms),
+    { retries: 2 }
+  );
+  const list = data.results || [];
+  return list
+    .filter((w) => w && w.title)
+    .map((w) => {
+      const doi = String(w.doi || '').replace(/^https?:\/\/doi\.org\//, '');
+      const types = [];
+      if (w.type) types.push(w.type);
+      return {
+        title: String(w.title).replace(/\s+/g, ' ').trim(),
+        ...cleanAuthors((w.authorships || []).map((a) => a.author && a.author.display_name)),
+        journal:
+          (w.primary_location && w.primary_location.source && w.primary_location.source.display_name) || '',
+        year: w.publication_year || null,
+        doi,
+        link: doi ? `https://doi.org/${doi}` : w.id || '',
+        abstract: truncateAbstract(openAlexAbstract(w)),
+        types,
+        source: 'OpenAlex',
+      };
+    });
+}
+
+/* --- Merge + dedupe ---------------------------------------------------- */
+
+function dedupeKey(rec) {
+  if (rec.doi) return `doi:${rec.doi.toLowerCase().replace(/^https?:\/\/doi\.org\//, '').trim()}`;
+  return `title:${rec.title.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()}`;
+}
+
+function mergeRecords(records) {
+  const byKey = new Map();
+  for (const rec of records) {
+    const key = dedupeKey(rec);
+    // Each source returns its list relevance-ranked; a record earns
+    // points for every source that surfaced it and how high it sat.
+    const relevance = 12 - (rec._rank || 0);
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, { ...rec, sources: [rec.source], types: [...(rec.types || [])], _relevance: relevance });
+      continue;
+    }
+    existing._relevance += relevance;
+    if (!existing.abstract && rec.abstract) existing.abstract = rec.abstract;
+    if (existing.abstract && rec.abstract && rec.abstract.length > existing.abstract.length) {
+      existing.abstract = rec.abstract;
+    }
+    if (!existing.journal && rec.journal) existing.journal = rec.journal;
+    if (!existing.year && rec.year) existing.year = rec.year;
+    if (!existing.link && rec.link) existing.link = rec.link;
+    if ((!existing.authors || existing.authors.length === 0) && rec.authors && rec.authors.length) {
+      existing.authors = rec.authors;
+      existing.authors_more = rec.authors_more;
+    }
+    for (const t of rec.types || []) {
+      if (!existing.types.includes(t)) existing.types.push(t);
+    }
+    if (!existing.sources.includes(rec.source)) existing.sources.push(rec.source);
+  }
+  const merged = [...byKey.values()].map((rec) => {
+    const { strength, basisType } = classifyDesign(rec.types);
+    return {
+      title: rec.title,
+      authors: rec.authors || [],
+      authors_more: !!rec.authors_more,
+      journal: rec.journal || '',
+      year: rec.year || null,
+      doi: rec.doi || '',
+      link: rec.link || '',
+      abstract: rec.abstract || '',
+      strength,
+      strength_basis: basisType
+        ? `Classified from the record's publication type: ${basisType}.`
+        : 'No publication type on the record; classified Weak.',
+      publication_types: rec.types,
+      sources: rec.sources,
+      _relevance: rec._relevance || 0,
+    };
+  });
+  merged.sort((a, b) => {
+    const r = (b._relevance || 0) - (a._relevance || 0);
+    if (r !== 0) return r;
+    const s = STRENGTH_ORDER[b.strength] - STRENGTH_ORDER[a.strength];
+    if (s !== 0) return s;
+    return (Number(b.year) || 0) - (Number(a.year) || 0);
+  });
+  for (const rec of merged) delete rec._relevance;
+  return merged;
+}
+
+async function handleResearchSearch(ctx, body) {
+  const query = cleanText(body.query, 300);
+  if (!query) return [400, { ok: false, error: 'query_required' }];
+  const words = query.split(/\s+/).filter(Boolean);
+  const mode = words.length >= 5 || CLAIM_MARKERS.test(query) ? 'claim' : 'topic';
+  const terms = keyTerms(query).join(' ') || query;
+  const sources = [
+    ['pubmed', searchPubMed],
+    ['europe_pmc', searchEuropePmc],
+    ['semantic_scholar', searchSemanticScholar],
+    ['openalex', searchOpenAlex],
+  ];
+  const settled = await Promise.allSettled(sources.map(([, fn]) => fn(terms)));
+  const status = {};
+  const all = [];
+  settled.forEach((res, i) => {
+    const name = sources[i][0];
+    if (res.status === 'fulfilled') {
+      status[name] = 'ok';
+      res.value.forEach((rec, idx) => {
+        rec._rank = idx;
+        all.push(rec);
+      });
+    } else {
+      status[name] = 'error';
+      console.error(`research-search ${name}: ${res.reason && res.reason.message}`);
+    }
+  });
+  if (all.length === 0 && Object.values(status).every((s) => s === 'error')) {
+    return [502, { ok: false, error: 'sources_unavailable', sources: status }];
+  }
+  const results = mergeRecords(all).slice(0, 12);
+  return [200, { ok: true, query, mode, terms, results, sources: status }];
+}
+
+/* --- Protocol search ---------------------------------------------------- */
+
+const PROTOCOLS_QUERY = `
+  query SfhProtocols($first: Int!) {
+    products(first: $first) {
+      nodes {
+        title
+        handle
+        description
+        tags
+        metafields(namespace: "sfh", first: 25) {
+          nodes { key value }
+        }
+      }
+    }
+  }`;
+
+const REVIEW_COUNTS_QUERY = `
+  query SfhReviewCounts($type: String!, $first: Int!, $after: String) {
+    metaobjects(type: $type, first: $first, after: $after) {
+      nodes {
+        protocolHandle: field(key: "protocol_handle") { value }
+      }
+      pageInfo { hasNextPage endCursor }
+    }
+  }`;
+
+let protocolCatalogueCache = null;
+
+async function loadProtocolCatalogue() {
+  if (protocolCatalogueCache && Date.now() - protocolCatalogueCache.at < 60_000) {
+    return protocolCatalogueCache;
+  }
+  const data = await adminGraphQL(PROTOCOLS_QUERY, { first: 100 });
+  const reviewCounts = {};
+  let after = null;
+  let hasNext = true;
+  while (hasNext) {
+    const page = await adminGraphQL(REVIEW_COUNTS_QUERY, {
+      type: 'sfh_review',
+      first: 100,
+      after,
+    });
+    for (const node of page.metaobjects.nodes) {
+      const h = node.protocolHandle && node.protocolHandle.value;
+      if (h) reviewCounts[h] = (reviewCounts[h] || 0) + 1;
+    }
+    hasNext = page.metaobjects.pageInfo.hasNextPage;
+    after = page.metaobjects.pageInfo.endCursor;
+  }
+  const products = (data.products.nodes || []).map((p) => {
+    const fields = {};
+    for (const mf of (p.metafields && p.metafields.nodes) || []) fields[mf.key] = mf.value;
+    const pctRaw = fields.worked_pct;
+    const pct = pctRaw === undefined || pctRaw === '' ? null : Number(pctRaw);
+    return {
+      title: p.title,
+      handle: p.handle,
+      description: p.description || '',
+      tags: p.tags || [],
+      fields,
+      worked_pct: Number.isFinite(pct) ? pct : null,
+      review_count: reviewCounts[p.handle] || 0,
+    };
+  });
+  protocolCatalogueCache = { at: Date.now(), products };
+  return protocolCatalogueCache;
+}
+
+function tokenizeForSearch(text) {
+  return String(text || '')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 3 && !SEARCH_STOPWORDS.has(w));
+}
+
+async function handleProtocolSearch(ctx, body) {
+  const problem = cleanText(body.problem || body.query, 300);
+  if (!problem) return [400, { ok: false, error: 'query_required' }];
+  const queryTokens = [...new Set(tokenizeForSearch(problem))];
+  if (queryTokens.length === 0) {
+    return [200, { ok: true, query: problem, results: [], total_protocols: 0 }];
+  }
+  const { products } = await loadProtocolCatalogue();
+  const scored = [];
+  for (const p of products) {
+    const titleTokens = new Set(tokenizeForSearch(p.title));
+    const tagTokens = new Set(tokenizeForSearch([...p.tags, p.fields.category || '', p.fields.topic || '', p.fields.topics || ''].join(' ')));
+    const bodyTokens = new Set(
+      tokenizeForSearch(
+        [p.description, p.fields.claim_line || '', p.fields.study_summary || '', p.fields.you_need || ''].join(' ')
+      )
+    );
+    let score = 0;
+    const matched = [];
+    for (const t of queryTokens) {
+      let w = 0;
+      if (titleTokens.has(t)) w = 3;
+      else if (tagTokens.has(t)) w = 2;
+      else if (bodyTokens.has(t)) w = 1;
+      if (w > 0) {
+        score += w;
+        matched.push(t);
+      }
+    }
+    if (score > 0) {
+      scored.push({
+        title: p.title,
+        handle: p.handle,
+        url: `/products/${p.handle}`,
+        worked_pct: p.worked_pct,
+        review_count: p.review_count,
+        matched,
+        score,
+      });
+    }
+  }
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    const pa = a.worked_pct === null ? -1 : a.worked_pct;
+    const pb = b.worked_pct === null ? -1 : b.worked_pct;
+    if (pb !== pa) return pb - pa;
+    if (b.review_count !== a.review_count) return b.review_count - a.review_count;
+    return a.title.localeCompare(b.title);
+  });
+  return [
+    200,
+    {
+      ok: true,
+      query: problem,
+      results: scored.map(({ score, ...rest }) => rest),
+      total_protocols: products.length,
+    },
+  ];
+}
+
+/* --- Public route guard -------------------------------------------------- */
+
+const publicHits = new Map();
+
+function publicRateLimit(req) {
+  const ip =
+    String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() ||
+    (req.socket && req.socket.remoteAddress) ||
+    'unknown';
+  const now = Date.now();
+  const windowMs = 60_000;
+  const max = 40;
+  const arr = (publicHits.get(ip) || []).filter((t) => now - t < windowMs);
+  if (arr.length >= max) {
+    publicHits.set(ip, arr);
+    return false;
+  }
+  arr.push(now);
+  publicHits.set(ip, arr);
+  if (publicHits.size > 5000) publicHits.clear();
+  return true;
+}
+
+const PUBLIC_ROUTES = {
+  'research-search': handleResearchSearch,
+  'protocol-search': handleProtocolSearch,
+};
+
 const ROUTES = {
   'to-run': handleToRun,
   like: handleLike,
@@ -576,6 +1467,10 @@ const ROUTES = {
   'list-add': handleListAdd,
   comment: handleComment,
   'review-like': handleReviewLike,
+  follow: handleFollow,
+  'list-publish': handleListPublish,
+  suggest: handleSuggest,
+  'suggestion-vote': handleSuggestionVote,
 };
 
 /* ------------------------------------------------------------------ */
@@ -619,12 +1514,39 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && action === 'health') {
       return sendJson(res, 200, { ok: true, service: 'sfh-member-service' });
     }
-    if (req.method !== 'POST' || !ROUTES[action]) {
+    if (req.method !== 'POST' || (!ROUTES[action] && !PUBLIC_ROUTES[action])) {
       return sendJson(res, 404, { ok: false, error: 'not_found' });
     }
 
-    // Identity comes from Shopify's signed proxy parameters only.
     const query = Object.fromEntries(url.searchParams.entries());
+
+    // Public search routes: no member identity is taken or needed, but
+    // the request still has to arrive through Shopify's signed proxy,
+    // and it is rate limited per caller.
+    if (PUBLIC_ROUTES[action]) {
+      if (!CONFIG.allowUnverifiedDev) {
+        if (!verifyProxySignature(query)) {
+          return sendJson(res, 401, { ok: false, error: 'bad_signature' });
+        }
+        if (query.shop && query.shop !== CONFIG.shopDomain) {
+          return sendJson(res, 401, { ok: false, error: 'wrong_shop' });
+        }
+      }
+      if (!publicRateLimit(req)) {
+        return sendJson(res, 429, { ok: false, error: 'rate_limited' });
+      }
+      const rawPublic = await readBody(req);
+      let publicBody = {};
+      try {
+        publicBody = rawPublic ? JSON.parse(rawPublic) : {};
+      } catch {
+        return sendJson(res, 400, { ok: false, error: 'bad_json' });
+      }
+      const [pStatus, pPayload] = await PUBLIC_ROUTES[action]({}, publicBody);
+      return sendJson(res, pStatus, pPayload);
+    }
+
+    // Identity comes from Shopify's signed proxy parameters only.
     let customerId = null;
     if (CONFIG.allowUnverifiedDev && req.headers['x-sfh-dev-customer']) {
       // LOCAL TESTING ONLY. Never set ALLOW_UNVERIFIED_DEV in production:
