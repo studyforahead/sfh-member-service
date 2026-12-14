@@ -159,7 +159,7 @@ function verifyProxySignature(query) {
       const v = Array.isArray(query[k]) ? query[k].join(',') : query[k];
       return `${esc(k)}=${esc(v)}`;
     })
-    .join('&');
+    .join('');
   const digest = crypto.createHmac('sha256', CONFIG.appSecret).update(input).digest('hex');
   const a = Buffer.from(digest, 'utf8');
   const b = Buffer.from(signature, 'utf8');
