@@ -1045,7 +1045,7 @@ function xmlAll(block, tag) {
 
 async function searchPubMed(terms) {
   const esearch = await fetchJson(
-    'https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&retmode=json&retmax=12&sort=relevance&term=' +
+    'https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&retmode=json&retmax=50&sort=relevance&term=' +
       encodeURIComponent(terms)
   );
   const ids = (esearch.esearchresult && esearch.esearchresult.idlist) || [];
@@ -1108,7 +1108,7 @@ async function searchPubMed(terms) {
 
 async function searchEuropePmc(terms) {
   const data = await fetchJson(
-    'https://www.ebi.ac.uk/europepmc/webservices/rest/search?format=json&resultType=core&pageSize=12&query=' +
+    'https://www.ebi.ac.uk/europepmc/webservices/rest/search?format=json&resultType=core&pageSize=50&query=' +
       encodeURIComponent(terms)
   );
   const list = (data.resultList && data.resultList.result) || [];
@@ -1142,7 +1142,7 @@ async function searchEuropePmc(terms) {
 
 async function searchSemanticScholar(terms) {
   const data = await fetchJson(
-    'https://api.semanticscholar.org/graph/v1/paper/search?limit=12&fields=title,authors,year,abstract,externalIds,venue,publicationTypes,url&query=' +
+    'https://api.semanticscholar.org/graph/v1/paper/search?limit=50&fields=title,authors,year,abstract,externalIds,venue,publicationTypes,url&query=' +
       encodeURIComponent(terms),
     { retries: 2 }
   );
@@ -1179,7 +1179,7 @@ function openAlexAbstract(work) {
 
 async function searchOpenAlex(terms) {
   const data = await fetchJson(
-    'https://api.openalex.org/works?per-page=12&mailto=letters@studyforahead.com&search=' +
+    'https://api.openalex.org/works?per-page=50&mailto=letters@studyforahead.com&search=' +
       encodeURIComponent(terms),
     { retries: 2 }
   );
@@ -1218,7 +1218,7 @@ function mergeRecords(records) {
     const key = dedupeKey(rec);
     // Each source returns its list relevance-ranked; a record earns
     // points for every source that surfaced it and how high it sat.
-    const relevance = 12 - (rec._rank || 0);
+    const relevance = 50 - (rec._rank || 0);
     const existing = byKey.get(key);
     if (!existing) {
       byKey.set(key, { ...rec, sources: [rec.source], types: [...(rec.types || [])], _relevance: relevance });
@@ -1303,7 +1303,7 @@ async function handleResearchSearch(ctx, body) {
   if (all.length === 0 && Object.values(status).every((s) => s === 'error')) {
     return [502, { ok: false, error: 'sources_unavailable', sources: status }];
   }
-  const results = mergeRecords(all).slice(0, 12);
+  const results = mergeRecords(all).slice(0, 100);
   return [200, { ok: true, query, mode, terms, results, sources: status }];
 }
 

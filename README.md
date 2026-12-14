@@ -72,8 +72,10 @@ minute per caller, then `429 rate_limited`).
 
 **`/research-search` — the Research Database.** Queries the free public
 APIs of PubMed (NCBI E-utilities), Europe PMC, Semantic Scholar and
-OpenAlex in parallel with the query's key terms, merges the records and
-dedupes them by DOI (falling back to normalised title). Each result
+OpenAlex in parallel with the query's key terms — each source fetches
+up to 50 records per query — merges the records and
+dedupes them by DOI (falling back to normalised title), and returns at
+most 100 merged results. Each result
 carries `title`, `authors`, `journal`, `year`, `doi`, `link`, a
 sensibly truncated `abstract`, the `sources` that surfaced it, and a
 study-design classification on the platform's strength scale, derived
