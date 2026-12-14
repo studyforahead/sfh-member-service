@@ -240,7 +240,13 @@ built-in SMTP client — the service still has no dependencies.
 See `.env.example`. The service needs the shop domain and one credential
 route (client id + secret, or an access token), plus the app secret for
 proxy signature verification (for Dev Dashboard apps the client secret is
-the app secret; the service falls back to it automatically).
+the app secret; the service falls back to it automatically). Two optional
+free keys keep the research search's rate-limited sources reliable:
+`OPENALEX_API_KEY` (anonymous OpenAlex calls share a per-IP daily budget,
+which a cloud host's shared egress exhausts — its 429 names the key as
+the fix) and `SEMANTIC_SCHOLAR_API_KEY` (its unauthenticated pool answers
+429 under load). Without a key the source still runs anonymously, and a
+failure is reported with its reason in the response's `sources` map.
 
 ## What remains to put it live (the user's steps)
 

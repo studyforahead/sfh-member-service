@@ -73,6 +73,14 @@ const CONFIG = {
   smtpFrom: process.env.SMTP_FROM || '',
   supportEmail: process.env.SUPPORT_EMAIL || 'letters@studyforahead.com',
   newsBlogId: 'gid://shopify/Blog/108781076696',
+  // Optional free API keys for the research search's rate-limited
+  // sources. OpenAlex budgets anonymous calls per IP per day (shared on
+  // any shared egress, e.g. a cloud host's), and Semantic Scholar
+  // throttles its unauthenticated pool; a key moves the service onto its
+  // own allowance. Without a key the source still runs anonymously and
+  // a rate limit is reported in the response's sources map.
+  openAlexApiKey: process.env.OPENALEX_API_KEY || '',
+  semanticScholarApiKey: process.env.SEMANTIC_SCHOLAR_API_KEY || '',
 };
 
 function requireConfig() {
@@ -911,7 +919,7 @@ async function handleSuggestionVote(ctx, body) {
 /* matches returns an empty result list.                               */
 /* ------------------------------------------------------------------ */
 
-async function fetchRawText(url, { timeoutMs = 9000, retries = 1 } = {}) {
+async function fetchRawText(url, { timeoutMs = 9000, retries = 1, headers = null } = {}) {
   let lastErr = null;
   for (let i = 0; i <= retries; i++) {
     const ctrl = new AbortController();
@@ -922,11 +930,21 @@ async function fetchRawText(url, { timeoutMs = 9000, retries = 1 } = {}) {
         headers: {
           'User-Agent': 'SFH-Research-Search/1.0 (studyforahead.com)',
           Accept: 'application/json, text/xml, */*',
+          ...(headers || {}),
         },
       });
       clearTimeout(timer);
       if (res.status === 429 || res.status >= 500) {
-        lastErr = new Error(`HTTP ${res.status}`);
+        // Keep the API's own explanation (e.g. OpenAlex's rate-limit
+        // message) so a failure states its reason, not just its code.
+        let detail = '';
+        try {
+          const parsed = JSON.parse(await res.text());
+          if (parsed && parsed.message) detail = `: ${String(parsed.message).slice(0, 160)}`;
+        } catch {
+          /* non-JSON or unreadable error body — the status code stands */
+        }
+        lastErr = new Error(`HTTP ${res.status}${detail}`);
         await new Promise((r) => setTimeout(r, 1200 * (i + 1)));
         continue;
       }
@@ -934,7 +952,8 @@ async function fetchRawText(url, { timeoutMs = 9000, retries = 1 } = {}) {
       return await res.text();
     } catch (err) {
       clearTimeout(timer);
-      lastErr = err;
+      lastErr =
+        err && err.name === 'AbortError' ? new Error(`timeout after ${timeoutMs}ms`) : err;
       if (i < retries) await new Promise((r) => setTimeout(r, 800 * (i + 1)));
     }
   }
@@ -1107,9 +1126,13 @@ async function searchPubMed(terms) {
 /* --- Europe PMC ----------------------------------------------------- */
 
 async function searchEuropePmc(terms) {
+  // resultType=core at pageSize 50 is a ~300KB body; on a slow network
+  // it outruns the shared 9s default and the fetch aborts mid-download
+  // (measured locally), so this source gets a longer timeout.
   const data = await fetchJson(
     'https://www.ebi.ac.uk/europepmc/webservices/rest/search?format=json&resultType=core&pageSize=50&query=' +
-      encodeURIComponent(terms)
+      encodeURIComponent(terms),
+    { timeoutMs: 30000 }
   );
   const list = (data.resultList && data.resultList.result) || [];
   return list
@@ -1144,7 +1167,12 @@ async function searchSemanticScholar(terms) {
   const data = await fetchJson(
     'https://api.semanticscholar.org/graph/v1/paper/search?limit=50&fields=title,authors,year,abstract,externalIds,venue,publicationTypes,url&query=' +
       encodeURIComponent(terms),
-    { retries: 2 }
+    {
+      retries: 2,
+      // The unauthenticated pool is shared and answers 429 under load;
+      // a free API key (x-api-key) gives the service its own limit.
+      headers: CONFIG.semanticScholarApiKey ? { 'x-api-key': CONFIG.semanticScholarApiKey } : null,
+    }
   );
   const list = data.data || [];
   return list
@@ -1178,9 +1206,14 @@ function openAlexAbstract(work) {
 }
 
 async function searchOpenAlex(terms) {
+  // Anonymous OpenAlex calls count against a daily budget shared by
+  // every user of the caller's IP (its 429 body says so), which a cloud
+  // host's shared egress exhausts; a free API key gives the service its
+  // own budget. The mailto (polite pool) is kept either way.
   const data = await fetchJson(
     'https://api.openalex.org/works?per-page=50&mailto=letters@studyforahead.com&search=' +
-      encodeURIComponent(terms),
+      encodeURIComponent(terms) +
+      (CONFIG.openAlexApiKey ? `&api_key=${encodeURIComponent(CONFIG.openAlexApiKey)}` : ''),
     { retries: 2 }
   );
   const list = data.results || [];
@@ -1296,11 +1329,13 @@ async function handleResearchSearch(ctx, body) {
         all.push(rec);
       });
     } else {
-      status[name] = 'error';
+      // A failed source states its reason in the map, not just "error":
+      // the theme only checks for 'ok', so the detail is safe to carry.
+      status[name] = `error: ${(res.reason && res.reason.message) || 'fetch failed'}`;
       console.error(`research-search ${name}: ${res.reason && res.reason.message}`);
     }
   });
-  if (all.length === 0 && Object.values(status).every((s) => s === 'error')) {
+  if (all.length === 0 && Object.values(status).every((s) => s !== 'ok')) {
     return [502, { ok: false, error: 'sources_unavailable', sources: status }];
   }
   const results = mergeRecords(all).slice(0, 100);
