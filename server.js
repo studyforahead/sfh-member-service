@@ -1616,7 +1616,7 @@ const NEWS_ARTICLES_QUERY = `
   query SfhNewsArticles($id: ID!) {
     blog(id: $id) {
       handle
-      articles(first: 5, sortKey: PUBLISHED_AT, reverse: true) {
+      articles(first: 5, reverse: true) {
         nodes { title handle publishedAt }
       }
     }
