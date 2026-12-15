@@ -132,12 +132,15 @@ the label is a classification of the record, not a verdict on the
 paper. Each result also carries `subjects`, `age_groups` and `sex`,
 derived only from the record's own MeSH descriptors (PubMed check tags
 and headings; Europe PMC's core records carry the same vocabulary):
-subjects are any of `humans`, `animals`, `cells` (in vitro / cell
-work); age groups any of `children`, `adults`, `older_adults`; sex any
+subjects are any of `humans`, `mice`, `cells` (in vitro / cell work)
+and `other_animals` — mice are split out of the animal evidence, and
+`other_animals` is animal evidence that is not (only) mice; age
+groups are the seven MeSH groups kept separate: `infant`, `child`,
+`adolescent`, `young_adult`, `adult`, `middle_aged`, `aged`; sex any
 of `male`, `female`. Semantic Scholar and OpenAlex carry no MeSH, so
-their records get empty lists, which the papers page offers as the
-"Not stated" filter option. Nothing is inferred from title or abstract
-text. Three more fields ride only when a source states them, and are
+their records get empty lists: the papers page renders no chips for
+an empty group and the record matches no choice in that filter
+group. Nothing is inferred from title or abstract text. Three more fields ride only when a source states them, and are
 absent otherwise: `cited_by` (OpenAlex's `cited_by_count` for the
 work; on a merged record, the highest figure any source reported),
 `free_full_text: true` (Europe PMC marks the record open access or

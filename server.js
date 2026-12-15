@@ -1021,9 +1021,18 @@ function classifyDesign(types) {
 /* descriptors: PubMed's check tags and headings, and the same       */
 /* vocabulary on Europe PMC's core records. Nothing is inferred      */
 /* from title or abstract text. A record whose sources carry no      */
-/* MeSH gets empty lists, which the papers page shows as             */
-/* "Not stated". Semantic Scholar and OpenAlex carry no MeSH, so     */
-/* their records always arrive empty here.                           */
+/* MeSH gets empty lists: the papers page renders no chips for an    */
+/* empty group and the record matches no choice in that filter       */
+/* group. Semantic Scholar and OpenAlex carry no MeSH, so their      */
+/* records always arrive empty here.                                 */
+/*                                                                   */
+/* Mice are split out of the animal evidence: a record counts as     */
+/* Mice when any descriptor is "Mice" or a "Mice, ..." strain or     */
+/* variant. Other Animals is animal evidence that is not (only)      */
+/* mice: a non-mice animal descriptor, or the Animals check tag on   */
+/* a record with no mice descriptors. A record can carry several     */
+/* subject values at once (a paper can be Humans and Mice). Age      */
+/* groups are the seven MeSH groups, kept separate.                  */
 
 const MESH_CELLS = new Set([
   'cell line',
@@ -1034,28 +1043,82 @@ const MESH_CELLS = new Set([
   'cell culture techniques',
   'primary cell culture',
 ]);
-const MESH_CHILDREN = new Set(['infant', 'infant, newborn', 'child', 'child, preschool', 'adolescent']);
-const MESH_ADULTS = new Set(['young adult', 'adult', 'middle aged']);
-const MESH_OLDER_ADULTS = new Set(['aged', 'aged, 80 and over']);
+const MESH_OTHER_ANIMALS = new Set([
+  'rats',
+  'dogs',
+  'cats',
+  'rabbits',
+  'swine',
+  'cattle',
+  'sheep',
+  'goats',
+  'horses',
+  'chickens',
+  'guinea pigs',
+  'cricetinae',
+  'mesocricetus',
+  'ferrets',
+  'monkeys',
+  'primates',
+  'zebrafish',
+  'drosophila',
+  'drosophila melanogaster',
+  'xenopus',
+  'xenopus laevis',
+  'caenorhabditis elegans',
+  'animals, domestic',
+  'animals, laboratory',
+  'animals, newborn',
+  'animals, wild',
+  'animals, zoo',
+  'disease models, animal',
+]);
+
+function isMiceDescriptor(d) {
+  return d === 'mice' || d.startsWith('mice,');
+}
+
+function isOtherAnimalDescriptor(d) {
+  return MESH_OTHER_ANIMALS.has(d) || d.startsWith('rats,');
+}
+
+function meshAgeGroup(d) {
+  if (d === 'infant' || d.startsWith('infant,')) return 'infant';
+  if (d === 'child' || d.startsWith('child,')) return 'child';
+  if (d === 'adolescent') return 'adolescent';
+  if (d === 'young adult') return 'young_adult';
+  if (d === 'adult') return 'adult';
+  if (d === 'middle aged') return 'middle_aged';
+  if (d === 'aged' || d.startsWith('aged,')) return 'aged';
+  return null;
+}
 
 function subjectTagsFromMesh(descriptors) {
   const subjects = new Set();
   const ageGroups = new Set();
   const sex = new Set();
+  let animalsTag = false;
+  let mice = false;
+  let otherAnimal = false;
   for (const raw of descriptors || []) {
     const d = String(raw).toLowerCase().replace(/\s+/g, ' ').trim();
     if (d === 'humans') subjects.add('humans');
-    else if (d === 'animals') subjects.add('animals');
     else if (MESH_CELLS.has(d)) subjects.add('cells');
-    if (MESH_CHILDREN.has(d)) ageGroups.add('children');
-    else if (MESH_ADULTS.has(d)) ageGroups.add('adults');
-    else if (MESH_OLDER_ADULTS.has(d)) ageGroups.add('older_adults');
+    if (d === 'animals') animalsTag = true;
+    if (isMiceDescriptor(d)) mice = true;
+    else if (isOtherAnimalDescriptor(d)) otherAnimal = true;
+    const age = meshAgeGroup(d);
+    if (age) ageGroups.add(age);
     if (d === 'male') sex.add('male');
     else if (d === 'female') sex.add('female');
   }
+  if (mice) subjects.add('mice');
+  if (otherAnimal || (animalsTag && !mice)) subjects.add('other_animals');
   return {
-    subjects: ['humans', 'animals', 'cells'].filter((v) => subjects.has(v)),
-    age_groups: ['children', 'adults', 'older_adults'].filter((v) => ageGroups.has(v)),
+    subjects: ['humans', 'mice', 'cells', 'other_animals'].filter((v) => subjects.has(v)),
+    age_groups: ['infant', 'child', 'adolescent', 'young_adult', 'adult', 'middle_aged', 'aged'].filter((v) =>
+      ageGroups.has(v)
+    ),
     sex: ['male', 'female'].filter((v) => sex.has(v)),
   };
 }
