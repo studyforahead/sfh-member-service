@@ -133,6 +133,83 @@ const EPMC_RESULTS = [
     isOpenAccess: 'N',
   },
   {
+    id: '30000001',
+    source: 'MED',
+    title: 'SIK3 signalling in mouse sleep',
+    authorList: { author: [{ fullName: 'Honda T' }] },
+    pubYear: '2026',
+    doi: '10.0000/mice.sleep.1',
+    abstractText: 'A mouse study.',
+    pubTypeList: { pubType: ['Journal Article'] },
+    meshHeadingList: {
+      meshHeading: [
+        { descriptorName: 'Animals' },
+        { descriptorName: 'Mice' },
+        { descriptorName: 'Mice, Inbred C57BL' },
+        { descriptorName: 'Male' },
+      ],
+    },
+    isOpenAccess: 'N',
+  },
+  {
+    id: '30000002',
+    source: 'MED',
+    title: 'A translational sleep study across humans, mice and rats',
+    authorList: { author: [{ fullName: 'Smith J' }] },
+    pubYear: '2024',
+    doi: '10.0000/mixed.sleep.2',
+    abstractText: 'A mixed-species study.',
+    pubTypeList: { pubType: ['Journal Article'] },
+    meshHeadingList: {
+      meshHeading: [
+        { descriptorName: 'Humans' },
+        { descriptorName: 'Animals' },
+        { descriptorName: 'Mice' },
+        { descriptorName: 'Rats' },
+        { descriptorName: 'Adult' },
+        { descriptorName: 'Female' },
+      ],
+    },
+    isOpenAccess: 'N',
+  },
+  {
+    id: '30000003',
+    source: 'MED',
+    title: 'Sleep architecture in dogs',
+    authorList: { author: [{ fullName: 'Kis A' }] },
+    pubYear: '2023',
+    doi: '10.0000/dogs.sleep.3',
+    abstractText: 'A dog study.',
+    pubTypeList: { pubType: ['Journal Article'] },
+    meshHeadingList: {
+      meshHeading: [{ descriptorName: 'Animals' }, { descriptorName: 'Dogs' }],
+    },
+    isOpenAccess: 'N',
+  },
+  {
+    id: '30000004',
+    source: 'MED',
+    title: 'Sleep across the human lifespan',
+    authorList: { author: [{ fullName: 'Ohayon M' }] },
+    pubYear: '2022',
+    doi: '10.0000/lifespan.sleep.4',
+    abstractText: 'A lifespan study.',
+    pubTypeList: { pubType: ['Journal Article', 'Review'] },
+    meshHeadingList: {
+      meshHeading: [
+        { descriptorName: 'Humans' },
+        { descriptorName: 'Infant, Newborn' },
+        { descriptorName: 'Child, Preschool' },
+        { descriptorName: 'Adolescent' },
+        { descriptorName: 'Young Adult' },
+        { descriptorName: 'Adult' },
+        { descriptorName: 'Middle Aged' },
+        { descriptorName: 'Aged, 80 and over' },
+      ],
+    },
+    isOpenAccess: 'N',
+  },
+  {
     id: 'PPR123456',
     source: 'PPR',
     title: 'A preprint on sleep transitions',
@@ -440,6 +517,7 @@ const tests = [
       assert.strictEqual(rec.cited_by, 157);
       assert.strictEqual(rec.protocol_handle, 'amber-glasses-before-bed');
       assert.deepStrictEqual(rec.subjects, ['humans']);
+      assert.deepStrictEqual(rec.age_groups, ['adult']);
       assert.ok(!('free_full_text' in rec), 'closed record carries no free_full_text');
       assert.ok(!('preprint' in rec), 'journal article carries no preprint flag');
     },
@@ -455,6 +533,59 @@ const tests = [
       assert.strictEqual(rec.free_full_text, true);
       assert.ok(!('cited_by' in rec), 'no OpenAlex record, no cited_by');
       assert.ok(!('protocol_handle' in rec), 'no protocol behind a preprint');
+    },
+  ],
+  [
+    'research-search: a mice record counts as Mice only, never Other Animals',
+    async () => {
+      const r = await post('/research-search', { query: 'sleep' });
+      assert.strictEqual(r.status, 200);
+      const rec = r.body.results.find((x) => x.doi === '10.0000/mice.sleep.1');
+      assert.ok(rec, 'mice record present');
+      assert.deepStrictEqual(rec.subjects, ['mice']);
+      assert.deepStrictEqual(rec.sex, ['male']);
+      assert.deepStrictEqual(rec.age_groups, []);
+    },
+  ],
+  [
+    'research-search: a mixed record carries Humans, Mice and Other Animals together',
+    async () => {
+      const r = await post('/research-search', { query: 'sleep' });
+      assert.strictEqual(r.status, 200);
+      const rec = r.body.results.find((x) => x.doi === '10.0000/mixed.sleep.2');
+      assert.ok(rec, 'mixed record present');
+      assert.deepStrictEqual(rec.subjects, ['humans', 'mice', 'other_animals']);
+      assert.deepStrictEqual(rec.age_groups, ['adult']);
+      assert.deepStrictEqual(rec.sex, ['female']);
+    },
+  ],
+  [
+    'research-search: a non-mice animal record counts as Other Animals',
+    async () => {
+      const r = await post('/research-search', { query: 'sleep' });
+      assert.strictEqual(r.status, 200);
+      const rec = r.body.results.find((x) => x.doi === '10.0000/dogs.sleep.3');
+      assert.ok(rec, 'dog record present');
+      assert.deepStrictEqual(rec.subjects, ['other_animals']);
+    },
+  ],
+  [
+    'research-search: age groups come back as the seven MeSH groups, each separate',
+    async () => {
+      const r = await post('/research-search', { query: 'sleep' });
+      assert.strictEqual(r.status, 200);
+      const rec = r.body.results.find((x) => x.doi === '10.0000/lifespan.sleep.4');
+      assert.ok(rec, 'lifespan record present');
+      assert.deepStrictEqual(rec.age_groups, [
+        'infant',
+        'child',
+        'adolescent',
+        'young_adult',
+        'adult',
+        'middle_aged',
+        'aged',
+      ]);
+      assert.deepStrictEqual(rec.subjects, ['humans']);
     },
   ],
 ];
