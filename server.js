@@ -1000,6 +1000,50 @@ function classifyDesign(types) {
   return best;
 }
 
+/* --- Subject metadata (MeSH) --------------------------------------- */
+/* Subjects, age group and sex come only from the record's own MeSH  */
+/* descriptors: PubMed's check tags and headings, and the same       */
+/* vocabulary on Europe PMC's core records. Nothing is inferred      */
+/* from title or abstract text. A record whose sources carry no      */
+/* MeSH gets empty lists, which the papers page shows as             */
+/* "Not stated". Semantic Scholar and OpenAlex carry no MeSH, so     */
+/* their records always arrive empty here.                           */
+
+const MESH_CELLS = new Set([
+  'cell line',
+  'cell line, tumor',
+  'cells, cultured',
+  'tumor cells, cultured',
+  'in vitro techniques',
+  'cell culture techniques',
+  'primary cell culture',
+]);
+const MESH_CHILDREN = new Set(['infant', 'infant, newborn', 'child', 'child, preschool', 'adolescent']);
+const MESH_ADULTS = new Set(['young adult', 'adult', 'middle aged']);
+const MESH_OLDER_ADULTS = new Set(['aged', 'aged, 80 and over']);
+
+function subjectTagsFromMesh(descriptors) {
+  const subjects = new Set();
+  const ageGroups = new Set();
+  const sex = new Set();
+  for (const raw of descriptors || []) {
+    const d = String(raw).toLowerCase().replace(/\s+/g, ' ').trim();
+    if (d === 'humans') subjects.add('humans');
+    else if (d === 'animals') subjects.add('animals');
+    else if (MESH_CELLS.has(d)) subjects.add('cells');
+    if (MESH_CHILDREN.has(d)) ageGroups.add('children');
+    else if (MESH_ADULTS.has(d)) ageGroups.add('adults');
+    else if (MESH_OLDER_ADULTS.has(d)) ageGroups.add('older_adults');
+    if (d === 'male') sex.add('male');
+    else if (d === 'female') sex.add('female');
+  }
+  return {
+    subjects: ['humans', 'animals', 'cells'].filter((v) => subjects.has(v)),
+    age_groups: ['children', 'adults', 'older_adults'].filter((v) => ageGroups.has(v)),
+    sex: ['male', 'female'].filter((v) => sex.has(v)),
+  };
+}
+
 /* --- Query handling ------------------------------------------------ */
 
 const SEARCH_STOPWORDS = new Set(
@@ -1122,6 +1166,7 @@ async function searchPubMed(terms) {
           : '',
       abstract: truncateAbstract(abstractParts.join(' ')),
       types: xmlAll(block, 'PublicationType').map(xmlClean),
+      ...subjectTagsFromMesh(xmlAll(block, 'DescriptorName').map(xmlClean)),
       source: 'PubMed',
     });
   }
@@ -1148,6 +1193,9 @@ async function searchEuropePmc(terms) {
           ? r.authorList.author.map((a) => a.fullName)
           : String(r.authorString || '').split(',').map((s) => s.trim());
       const doi = r.doi || '';
+      const meshNames = ((r.meshHeadingList && r.meshHeadingList.meshHeading) || [])
+        .map((h) => h && h.descriptorName)
+        .filter(Boolean);
       return {
         title: String(r.title).replace(/\s+/g, ' ').trim(),
         ...cleanAuthors(authors),
@@ -1161,6 +1209,7 @@ async function searchEuropePmc(terms) {
             : '',
         abstract: truncateAbstract(xmlClean(r.abstractText || '')),
         types: (r.pubTypeList && r.pubTypeList.pubType) || [],
+        ...subjectTagsFromMesh(meshNames),
         source: 'Europe PMC',
       };
     });
@@ -1259,7 +1308,15 @@ function mergeRecords(records) {
     const relevance = 50 - (rec._rank || 0);
     const existing = byKey.get(key);
     if (!existing) {
-      byKey.set(key, { ...rec, sources: [rec.source], types: [...(rec.types || [])], _relevance: relevance });
+      byKey.set(key, {
+        ...rec,
+        sources: [rec.source],
+        types: [...(rec.types || [])],
+        subjects: [...(rec.subjects || [])],
+        age_groups: [...(rec.age_groups || [])],
+        sex: [...(rec.sex || [])],
+        _relevance: relevance,
+      });
       continue;
     }
     existing._relevance += relevance;
@@ -1276,6 +1333,11 @@ function mergeRecords(records) {
     }
     for (const t of rec.types || []) {
       if (!existing.types.includes(t)) existing.types.push(t);
+    }
+    for (const field of ['subjects', 'age_groups', 'sex']) {
+      for (const v of rec[field] || []) {
+        if (!existing[field].includes(v)) existing[field].push(v);
+      }
     }
     if (!existing.sources.includes(rec.source)) existing.sources.push(rec.source);
   }
@@ -1295,6 +1357,9 @@ function mergeRecords(records) {
         ? `Classified from the record's publication type: ${basisType}.`
         : 'No publication type on the record; classified Weak.',
       publication_types: rec.types,
+      subjects: rec.subjects || [],
+      age_groups: rec.age_groups || [],
+      sex: rec.sex || [],
       sources: rec.sources,
       _relevance: rec._relevance || 0,
     };
