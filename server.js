@@ -44,6 +44,17 @@
  *       identity is taken or needed; the homepage Feedback section
  *       posts through the same signed proxy and rate limit as the
  *       other public routes.
+ *   - View tracking: the member's sfh.viewed customer metafield, a
+ *       capped list of the protocols they have opened, written by
+ *       /seen (signed-in members only; a signed-out call is a no-op).
+ *   - Recommendations: /recommendations answers the protocol page's
+ *       More Protocols rail. It takes identity from the signed proxy
+ *       parameters when a member is signed in and answers in
+ *       "personal" mode (their Worked protocols' category/topics
+ *       first, then their liked/saved ones, excluding everything they
+ *       have reviewed, liked, saved or viewed); with no member, or a
+ *       member with no history, it answers in "fallback" mode (the
+ *       whole catalogue by Worked percentage, then like count).
  *
  * No dependencies. Node >= 18 (global fetch). Run: npm start
  */
@@ -202,7 +213,7 @@ const CUSTOMER_FIELDS_QUERY = `
       id
       firstName
       lastName
-      metafields(namespace: "sfh", first: 10) {
+      metafields(namespace: "sfh", first: 20) {
         nodes { key value }
       }
     }
@@ -261,6 +272,11 @@ async function writeCustomerField(customerGid, key, value) {
  *             with the sfh_follow metaobject index the profiles count
  *             from. Public lists are NOT stored here: /list-publish
  *             mirrors a list into an sfh_list metaobject while public.
+ *   viewed  : [{ "handle": "<product handle>", "date": "YYYY-MM-DD" }]
+ *             — written by /seen, most recent last, capped at the
+ *             most recent 200. /recommendations excludes these for a
+ *             signed-in member, so the More Protocols rail only ever
+ *             offers protocols the member has not opened yet.
  */
 const asArray = (v) => (Array.isArray(v) ? v : []);
 
@@ -1548,6 +1564,217 @@ async function handleProtocolSearch(ctx, body) {
   ];
 }
 
+/* --- Recommendations and view tracking ---------------------------------- */
+/*                                                                        */
+/*   /recommendations — the protocol page's More Protocols rail. The      */
+/*   request arrives through the signed proxy like every other route,     */
+/*   so a signed-in member's identity is available from                   */
+/*   logged_in_customer_id, but the route also answers signed out.        */
+/*   Personal mode (member with history): protocols sharing               */
+/*   category/topics with the ones they marked Worked rank first,         */
+/*   then ones sharing category/topics with the ones they liked or        */
+/*   saved, then the rest of the catalogue by Worked percentage and       */
+/*   like count. The current protocol and everything the member has       */
+/*   reviewed, liked, saved or viewed is excluded — viewed protocols      */
+/*   are excluded outright rather than held back as filler, because       */
+/*   the catalogue is large enough that the rail never needs them.        */
+/*   Fallback mode (no member, or a member with no reviews, likes or      */
+/*   saves yet): the catalogue by Worked percentage, then like count,     */
+/*   current protocol excluded. The response names its mode so the        */
+/*   theme can apply the visitor's browser-local seen list on top of      */
+/*   a fallback answer.                                                   */
+/*                                                                        */
+/*   /seen — view tracking. A signed-in member's browser posts the        */
+/*   protocol handle on page load; the handle is appended to (or          */
+/*   refreshed in) the member's sfh.viewed metafield, capped at the       */
+/*   most recent 200. Signed out, the call is a no-op: visitors keep       */
+/*   their seen list in their own browser instead.                        */
+/* ------------------------------------------------------------------------ */
+
+const MEMBER_REVIEWS_QUERY = `
+  query SfhMemberReviews($type: String!, $first: Int!, $after: String) {
+    metaobjects(type: $type, first: $first, after: $after) {
+      nodes {
+        protocolHandle: field(key: "protocol_handle") { value }
+        worked: field(key: "worked") { value }
+        memberId: field(key: "member_id") { value }
+        date: field(key: "date") { value }
+      }
+      pageInfo { hasNextPage endCursor }
+    }
+  }`;
+
+// The member's own reviews as handle -> worked, the latest review per
+// protocol winning (dates are YYYY-MM-DD, so they sort as strings).
+async function loadMemberReviews(memberId) {
+  const mine = new Map();
+  let after = null;
+  let hasNext = true;
+  while (hasNext) {
+    const page = await adminGraphQL(MEMBER_REVIEWS_QUERY, {
+      type: 'sfh_review',
+      first: 100,
+      after,
+    });
+    for (const node of page.metaobjects.nodes) {
+      if (!node.memberId || node.memberId.value !== String(memberId)) continue;
+      const handle = node.protocolHandle && node.protocolHandle.value;
+      if (!handle) continue;
+      const date = (node.date && node.date.value) || '';
+      const prev = mine.get(handle);
+      if (!prev || date >= prev.date) {
+        mine.set(handle, {
+          worked: Boolean(node.worked && node.worked.value === 'true'),
+          date,
+        });
+      }
+    }
+    hasNext = page.metaobjects.pageInfo.hasNextPage;
+    after = page.metaobjects.pageInfo.endCursor;
+  }
+  const out = new Map();
+  for (const [handle, r] of mine) out.set(handle, r.worked);
+  return out;
+}
+
+// Category and topic keys a protocol carries: its "Letter — Category"
+// tag gives the category, other tags and the category/topic metafields
+// count as topics, and so do the significant words of its title (the
+// same tokeniser the protocol search uses).
+function protocolAffinityKeys(p) {
+  const keys = new Set();
+  for (const raw of p.tags || []) {
+    const tag = String(raw).trim();
+    if (!tag) continue;
+    if (tag.includes(' — ')) {
+      keys.add(`cat:${tag.split(' — ').pop().trim().toLowerCase()}`);
+    } else {
+      keys.add(`tag:${tag.toLowerCase()}`);
+    }
+  }
+  const fields = p.fields || {};
+  if (fields.category) keys.add(`cat:${String(fields.category).trim().toLowerCase()}`);
+  const topicText = [fields.topic || '', fields.topics || '', p.title || ''].join(' ');
+  for (const tok of tokenizeForSearch(topicText)) keys.add(`topic:${tok}`);
+  return keys;
+}
+
+// The platform's one effective percentage: the stored Worked share
+// once a protocol has reviews, 100 before the first review.
+function effectiveWorkedPct(p) {
+  if (!p.review_count) return 100;
+  return p.worked_pct === null || p.worked_pct === undefined ? 100 : p.worked_pct;
+}
+
+function catalogueRank(a, b, likeOf) {
+  const pctDiff = effectiveWorkedPct(b) - effectiveWorkedPct(a);
+  if (pctDiff !== 0) return pctDiff;
+  const likeDiff = likeOf(b) - likeOf(a);
+  if (likeDiff !== 0) return likeDiff;
+  return a.title.localeCompare(b.title);
+}
+
+async function handleRecommendations(ctx, body) {
+  const current = cleanHandle(body.current_handle || body.handle);
+  if (!current) return [400, { ok: false, error: 'bad_current_handle' }];
+  const { products } = await loadProtocolCatalogue();
+  const likeOf = (p) => parseInt((p.fields || {}).like_count, 10) || 0;
+  const byRank = (a, b) => catalogueRank(a, b, likeOf);
+  const fallback = () => [
+    200,
+    {
+      ok: true,
+      mode: 'fallback',
+      handles: products
+        .filter((p) => p.handle !== current)
+        .sort(byRank)
+        .slice(0, 8)
+        .map((p) => p.handle),
+    },
+  ];
+
+  if (!ctx.customerGid) return fallback();
+
+  const { fields } = await readCustomer(ctx.customerGid);
+  const reviews = await loadMemberReviews(ctx.customerId);
+  const liked = new Set(asArray(fields.likes).filter((h) => typeof h === 'string'));
+  const saved = new Set();
+  for (const e of asArray(fields.to_run)) if (e && e.p) saved.add(e.p);
+  for (const list of asArray(fields.lists)) {
+    for (const item of asArray(list && list.items)) if (item && item.p) saved.add(item.p);
+  }
+  const viewed = new Set();
+  for (const e of asArray(fields.viewed)) {
+    const h = e && (e.handle || e.p);
+    if (typeof h === 'string' && h) viewed.add(h);
+  }
+
+  const hasHistory = reviews.size > 0 || liked.size > 0 || saved.size > 0;
+  if (!hasHistory) return fallback();
+
+  const byHandle = new Map(products.map((p) => [p.handle, p]));
+  const workedKeys = new Set();
+  for (const [handle, worked] of reviews) {
+    if (!worked) continue;
+    const p = byHandle.get(handle);
+    if (p) for (const k of protocolAffinityKeys(p)) workedKeys.add(k);
+  }
+  const likedKeys = new Set();
+  for (const handle of [...liked, ...saved]) {
+    const p = byHandle.get(handle);
+    if (p) for (const k of protocolAffinityKeys(p)) likedKeys.add(k);
+  }
+  const affinityScore = (keys, wanted) => {
+    let score = 0;
+    for (const k of keys) {
+      if (wanted.has(k)) score += k.startsWith('cat:') ? 1000 : 1;
+    }
+    return score;
+  };
+
+  const excluded = new Set([current, ...reviews.keys(), ...liked, ...saved, ...viewed]);
+  const candidates = [];
+  for (const p of products) {
+    if (excluded.has(p.handle)) continue;
+    const keys = protocolAffinityKeys(p);
+    const workedScore = affinityScore(keys, workedKeys);
+    if (workedScore > 0) {
+      candidates.push({ p, tier: 0, score: workedScore });
+      continue;
+    }
+    const likedScore = affinityScore(keys, likedKeys);
+    if (likedScore > 0) {
+      candidates.push({ p, tier: 1, score: likedScore });
+      continue;
+    }
+    candidates.push({ p, tier: 2, score: 0 });
+  }
+  candidates.sort(
+    (a, b) => a.tier - b.tier || b.score - a.score || byRank(a.p, b.p)
+  );
+  return [
+    200,
+    { ok: true, mode: 'personal', handles: candidates.slice(0, 8).map((c) => c.p.handle) },
+  ];
+}
+
+async function handleSeen(ctx, body) {
+  // Visitors keep their seen list in their own browser; a signed-out
+  // call writes nothing and says so.
+  if (!ctx.customerGid) return [200, { ok: true, recorded: false }];
+  const handle = cleanHandle(body.handle || body.protocol_handle);
+  if (!handle) return [400, { ok: false, error: 'bad_handle' }];
+  const { fields } = await readCustomer(ctx.customerGid);
+  let list = asArray(fields.viewed)
+    .filter((e) => e && (e.handle || e.p))
+    .map((e) => ({ handle: e.handle || e.p, date: e.date || '' }));
+  list = list.filter((e) => e.handle !== handle);
+  list.push({ handle, date: todayInShopTz() });
+  if (list.length > 200) list = list.slice(list.length - 200);
+  await writeCustomerField(ctx.customerGid, 'viewed', list);
+  return [200, { ok: true, recorded: true }];
+}
+
 /* --- Chat (public — no member identity) --------------------------------- */
 /*                                                                     */
 /*   /chat — the site assistant. It answers ONLY from the platform's   */
@@ -2018,6 +2245,15 @@ const PUBLIC_ROUTES = {
   feedback: handleFeedback,
 };
 
+// Routes that verify the proxy signature and take the rate limit like
+// the public routes, but also read the member's identity from the
+// signed logged_in_customer_id when Shopify supplies one. Signed out,
+// /recommendations answers in fallback mode and /seen is a no-op.
+const OPTIONAL_AUTH_ROUTES = {
+  recommendations: handleRecommendations,
+  seen: handleSeen,
+};
+
 const ROUTES = {
   'to-run': handleToRun,
   like: handleLike,
@@ -2074,7 +2310,10 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && action === 'health') {
       return sendJson(res, 200, { ok: true, service: 'sfh-member-service' });
     }
-    if (req.method !== 'POST' || (!ROUTES[action] && !PUBLIC_ROUTES[action])) {
+    if (
+      req.method !== 'POST' ||
+      (!ROUTES[action] && !PUBLIC_ROUTES[action] && !OPTIONAL_AUTH_ROUTES[action])
+    ) {
       return sendJson(res, 404, { ok: false, error: 'not_found' });
     }
 
@@ -2083,7 +2322,7 @@ const server = http.createServer(async (req, res) => {
     // Public search routes: no member identity is taken or needed, but
     // the request still has to arrive through Shopify's signed proxy,
     // and it is rate limited per caller.
-    if (PUBLIC_ROUTES[action]) {
+    if (PUBLIC_ROUTES[action] || OPTIONAL_AUTH_ROUTES[action]) {
       if (!CONFIG.allowUnverifiedDev) {
         if (!verifyProxySignature(query)) {
           return sendJson(res, 401, { ok: false, error: 'bad_signature' });
@@ -2102,7 +2341,22 @@ const server = http.createServer(async (req, res) => {
       } catch {
         return sendJson(res, 400, { ok: false, error: 'bad_json' });
       }
-      const [pStatus, pPayload] = await PUBLIC_ROUTES[action]({}, publicBody);
+      let pubCtx = {};
+      if (OPTIONAL_AUTH_ROUTES[action]) {
+        // Identity, when there is any, comes from Shopify's signed
+        // proxy parameters only — never from the request body.
+        let cid = null;
+        if (CONFIG.allowUnverifiedDev && req.headers['x-sfh-dev-customer']) {
+          cid = String(req.headers['x-sfh-dev-customer']);
+        } else if (query.logged_in_customer_id) {
+          cid = String(query.logged_in_customer_id);
+        }
+        pubCtx = cid
+          ? { customerId: cid, customerGid: `gid://shopify/Customer/${cid}` }
+          : { customerId: null, customerGid: null };
+      }
+      const handler = PUBLIC_ROUTES[action] || OPTIONAL_AUTH_ROUTES[action];
+      const [pStatus, pPayload] = await handler(pubCtx, publicBody);
       return sendJson(res, pStatus, pPayload);
     }
 

@@ -57,9 +57,51 @@ Failure: `{ "ok": false, "error": "<code>" }` with a matching HTTP status.
 | `/suggestion-vote` | `{ "suggestion_id", "on": true/false }` | Adds/removes the suggestion in the member's `sfh.suggestion_votes` metafield and moves the entry's `vote_count` field by one (never below 0) | `{ on, vote_count }` |
 | `/chat` | `{ "message", "mode"? }` or `{ "support_email", "support_message", "page"? }` | Support submissions create an `sfh_support` metaobject; everything else only reads | `{ intent, reply, links, results? }`; support answers add `{ stored, emailed }` (see Chat below) |
 | `/feedback` | `{ "message", "email"?, "kind"?, "page"? }` | Creates an `sfh_feedback` metaobject (admin-only). Open to any visitor — no identity is taken; the request still arrives through the signed proxy and is rate limited like the other public routes. Message is required and capped at 2,000 characters; the email is optional and capped at 200; the kind is the sender's pill pick in the Feedback section (`Features` / `Studies` / `Protocols`), optional and capped at 40 | `{ stored: true, emailed: false, feedback_id }` — the service emails nothing itself; feedback reaches the owner through the same daily mail sweep as support requests |
+| `/recommendations` | `{ "current_handle" }` | Nothing — reads the member's own reviews and metafields when signed in | `{ mode, handles }` — up to 8 protocol handles in rail order; `mode` is `"personal"` or `"fallback"` (see Recommendations below) |
+| `/seen` | `{ "handle" }` | Appends/refreshes the protocol in the member's `sfh.viewed` metafield (most recent 200 kept). Signed out it writes nothing | `{ recorded: true }` for a member, `{ recorded: false }` signed out |
 | `/research-search` | `{ "query" }` | Nothing — reads the four public research APIs only | `{ query, mode, terms, results, sources }` (see Search below) |
 | `/protocol-search` | `{ "problem" }` (or `{ "query" }`) | Nothing — reads products and review counts | `{ query, results, total_protocols }` (see Search below) |
 | `/health` (GET) | — | — | `{ "ok": true }` |
+
+## Recommendations and view tracking
+
+**`/recommendations` — the More Protocols rail.** The protocol page's
+rail calls this with the handle of the protocol being viewed. The
+route verifies the proxy signature and takes the rate limit like the
+public routes, and reads the member's identity from the signed
+`logged_in_customer_id` when Shopify supplies one — so it answers
+both visitors and members, in two modes:
+
+- **`personal`** (a signed-in member with at least one review, like
+  or save): the current protocol and everything the member has
+  reviewed, liked, saved (To run or any list) or viewed is excluded.
+  What remains ranks in three tiers: protocols sharing category or
+  topics with ones the member marked **Worked** (a shared category
+  outweighs shared topic words), then protocols sharing category or
+  topics with ones they liked or saved, then the rest of the
+  catalogue by effective Worked percentage (the stored share once a
+  protocol has reviews, 100 before the first review), then like
+  count, then title. Viewed protocols are excluded outright rather
+  than held back as filler — the catalogue is large enough that the
+  rail never needs them.
+- **`fallback`** (no member signed in, or a member with no history):
+  the whole catalogue by effective Worked percentage, then like
+  count, then title, current protocol excluded. The theme applies a
+  visitor's browser-local seen list on top of a fallback answer
+  before re-rendering the rail.
+
+**`/seen` — view tracking.** A signed-in member's browser posts the
+current protocol's handle on page load. The handle is appended to
+the member's `sfh.viewed` metafield, or refreshed in place when it
+is already there (never duplicated), and the list is capped at the
+most recent 200 entries of `{ "handle", "date" }`. Signed out, the
+call is a no-op answering `{ recorded: false }` — visitors keep
+their seen list in their own browser's local storage instead, and
+no visitor data reaches the store.
+
+Boot tests for both endpoints (personal ordering, exclusions,
+fallback, idempotence, the 200 cap, the visitor no-op) run against a
+mocked Admin API: `npm test`.
 
 ## Search endpoints (public, no member identity)
 
@@ -242,7 +284,10 @@ built-in SMTP client — the service still has no dependencies.
   Study Suggestions board renders, sorted by `vote_count`.
 - Customer metafield definitions (namespace `sfh`, type `json`,
   storefront PUBLIC_READ): `run_log`, `to_run`, `likes`, `lists`,
-  `review_likes`, `following`, `suggestion_votes`.
+  `review_likes`, `following`, `suggestion_votes`, `viewed`.
+  (`viewed` was added 2026-12-14 for view tracking: the capped list
+  of `{ "handle", "date" }` a member has opened, written by `/seen`
+  and read by `/recommendations`.)
   (`run_log` is legacy: the definition still exists, but nothing reads
   or writes it since `/track` was retired on 2026-12-13. The Lists
   page's Completed block is derived from the member's own reviews.)
