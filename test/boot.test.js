@@ -1,6 +1,7 @@
 'use strict';
 /*
- * Boot tests for /recommendations and /seen against a mocked Admin API.
+ * Boot tests for /recommendations, /seen and /research-search against
+ * a mocked Admin API and canned public-API records.
  *
  * The service is required in-process with ALLOW_UNVERIFIED_DEV=1 (the
  * documented local-testing switch), global.fetch is replaced with a
@@ -43,6 +44,25 @@ const PRODUCTS = [
   // percentage rule puts it below every unreviewed protocol despite
   // its like count.
   product('plain-high', 'Plain High', ['F — Focus'], 50, 40),
+  // The paper behind this protocol is the Burkhart & Phelps record in
+  // the research fixtures below: its citation carries the DOI the
+  // /research-search protocol map reads.
+  {
+    title: 'Glasses at Night',
+    handle: 'amber-glasses-before-bed',
+    description: '',
+    tags: [],
+    metafields: {
+      nodes: [
+        { key: 'like_count', value: '0' },
+        {
+          key: 'citation',
+          value:
+            'Burkhart K, Phelps JR. Chronobiology International. 2009;26(8):1602–1612. doi:10.3109/07420520903523719',
+        },
+      ],
+    },
+  },
 ];
 
 const REVIEWS = [
@@ -86,8 +106,83 @@ function gqlResponse(payload) {
   return { ok: true, status: 200, json: async () => payload };
 }
 
+/* Canned public-API records for /research-search: the Burkhart &     */
+/* Phelps paper (Europe PMC + OpenAlex, the same work in both) and   */
+/* one Europe PMC preprint. PubMed and Semantic Scholar answer       */
+/* empty, so the merge is exercised across exactly two sources.      */
+
+const EPMC_RESULTS = [
+  {
+    id: '20030543',
+    source: 'MED',
+    title: 'Amber lenses to block blue light and improve sleep: a randomized trial',
+    authorList: { author: [{ fullName: 'Burkhart K' }, { fullName: 'Phelps JR' }] },
+    journalInfo: { journal: { title: 'Chronobiology International' } },
+    pubYear: '2009',
+    doi: '10.3109/07420520903523719',
+    abstractText: 'All light is not equal: blue wavelengths are the most potent.',
+    pubTypeList: { pubType: ['Journal Article', 'Randomized Controlled Trial'] },
+    meshHeadingList: {
+      meshHeading: [
+        { descriptorName: 'Humans' },
+        { descriptorName: 'Adult' },
+        { descriptorName: 'Male' },
+        { descriptorName: 'Female' },
+      ],
+    },
+    isOpenAccess: 'N',
+  },
+  {
+    id: 'PPR123456',
+    source: 'PPR',
+    title: 'A preprint on sleep transitions',
+    authorList: { author: [{ fullName: 'Yang F' }] },
+    pubYear: '2026',
+    doi: '10.21203/rs.3.rs-000000/v1',
+    abstractText: 'A preprint abstract.',
+    pubTypeList: { pubType: ['Preprint'] },
+    isOpenAccess: 'Y',
+    fullTextUrlList: { fullTextUrl: [{ url: 'https://example.invalid/fulltext' }] },
+  },
+];
+
+const OPENALEX_RESULTS = [
+  {
+    id: 'https://openalex.org/W0000000000',
+    title: 'Amber lenses to block blue light and improve sleep: a randomized trial',
+    doi: 'https://doi.org/10.3109/07420520903523719',
+    type: 'article',
+    publication_year: 2009,
+    cited_by_count: 157,
+    authorships: [{ author: { display_name: 'Kimberly Burkhart' } }],
+    primary_location: { source: { display_name: 'Chronobiology International' } },
+    abstract_inverted_index: null,
+  },
+];
+
+function apiResponse(payload) {
+  return {
+    ok: true,
+    status: 200,
+    json: async () => payload,
+    text: async () => JSON.stringify(payload),
+  };
+}
+
 global.fetch = async (url, opts) => {
   const u = String(url);
+  if (u.includes('eutils.ncbi.nlm.nih.gov')) {
+    return apiResponse({ esearchresult: { idlist: [] } });
+  }
+  if (u.includes('europepmc')) {
+    return apiResponse({ resultList: { result: EPMC_RESULTS } });
+  }
+  if (u.includes('semanticscholar')) {
+    return apiResponse({ data: [] });
+  }
+  if (u.includes('api.openalex.org')) {
+    return apiResponse({ results: OPENALEX_RESULTS });
+  }
   if (!u.includes('/admin/api/')) throw new Error(`unexpected fetch: ${u}`);
   const { query, variables } = JSON.parse(opts.body);
   if (query.includes('SfhCustomerFields')) {
@@ -222,11 +317,11 @@ const FALLBACK_ORDER = [
   'plain-low',
   'unwind-sibling',
   'cat-sibling',
+  'amber-glasses-before-bed',
   'liked-cat',
   'reviewed-down',
   'saved-protocol',
   'viewed-protocol',
-  'worked-cat',
 ];
 
 const tests = [
@@ -259,6 +354,7 @@ const tests = [
         'cat-sibling',
         'unwind-sibling',
         'plain-low',
+        'amber-glasses-before-bed',
         'plain-high',
       ]);
       for (const excluded of [
@@ -331,6 +427,34 @@ const tests = [
       const r = await post('/seen', { handle: 'Bad Handle!' }, 333);
       assert.strictEqual(r.status, 400);
       assert.strictEqual(r.body.error, 'bad_handle');
+    },
+  ],
+  [
+    'research-search: merged record carries cited_by from OpenAlex and the protocol handle from its DOI',
+    async () => {
+      const r = await post('/research-search', { query: 'sleep' });
+      assert.strictEqual(r.status, 200);
+      assert.strictEqual(r.body.ok, true);
+      const rec = r.body.results.find((x) => x.doi === '10.3109/07420520903523719');
+      assert.ok(rec, 'Burkhart record present');
+      assert.strictEqual(rec.cited_by, 157);
+      assert.strictEqual(rec.protocol_handle, 'amber-glasses-before-bed');
+      assert.deepStrictEqual(rec.subjects, ['humans']);
+      assert.ok(!('free_full_text' in rec), 'closed record carries no free_full_text');
+      assert.ok(!('preprint' in rec), 'journal article carries no preprint flag');
+    },
+  ],
+  [
+    'research-search: preprint record is flagged, open access is flagged, and uncited records carry no cited_by',
+    async () => {
+      const r = await post('/research-search', { query: 'sleep' });
+      assert.strictEqual(r.status, 200);
+      const rec = r.body.results.find((x) => x.doi === '10.21203/rs.3.rs-000000/v1');
+      assert.ok(rec, 'preprint record present');
+      assert.strictEqual(rec.preprint, true);
+      assert.strictEqual(rec.free_full_text, true);
+      assert.ok(!('cited_by' in rec), 'no OpenAlex record, no cited_by');
+      assert.ok(!('protocol_handle' in rec), 'no protocol behind a preprint');
     },
   ],
 ];
