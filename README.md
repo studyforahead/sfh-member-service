@@ -137,7 +137,17 @@ work); age groups any of `children`, `adults`, `older_adults`; sex any
 of `male`, `female`. Semantic Scholar and OpenAlex carry no MeSH, so
 their records get empty lists, which the papers page offers as the
 "Not stated" filter option. Nothing is inferred from title or abstract
-text. Results are ordered by relevance across the sources first, then
+text. Three more fields ride only when a source states them, and are
+absent otherwise: `cited_by` (OpenAlex's `cited_by_count` for the
+work; on a merged record, the highest figure any source reported),
+`free_full_text: true` (Europe PMC marks the record open access or
+carries a full-text URL) and `preprint: true` (Europe PMC carries the
+record from a preprint server or types it as a preprint). A result
+whose DOI is the paper behind one of the store's protocols also
+carries `protocol_handle` — the DOI is read out of the product's
+`sfh.citation` metafield, from the same cached catalogue the protocol
+search reads — which powers the papers page's "Run this study" link.
+Results are ordered by relevance across the sources first, then
 strength, then year. The response's `sources` map reports each API as
 `ok` or `error`; a source that fails never fails the search unless all
 four do (`502 sources_unavailable`). When the query reads as a claim

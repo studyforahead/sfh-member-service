@@ -1225,6 +1225,20 @@ async function searchEuropePmc(terms) {
             : '',
         abstract: truncateAbstract(xmlClean(r.abstractText || '')),
         types: (r.pubTypeList && r.pubTypeList.pubType) || [],
+        // Open access is what the record itself says: Europe PMC's
+        // isOpenAccess flag, or a full-text URL on the record. The
+        // field is set only when true, so the papers page can tag a
+        // record "Free full text" without ever guessing.
+        ...(r.isOpenAccess === 'Y' ||
+        ((r.fullTextUrlList && r.fullTextUrlList.fullTextUrl) || []).length > 0
+          ? { free_full_text: true }
+          : {}),
+        // A preprint is a record Europe PMC carries from a preprint
+        // server (source PPR) or types as one. Set only when true.
+        ...(r.source === 'PPR' ||
+        ((r.pubTypeList && r.pubTypeList.pubType) || []).some((t) => /preprint/i.test(String(t)))
+          ? { preprint: true }
+          : {}),
         ...subjectTagsFromMesh(meshNames),
         source: 'Europe PMC',
       };
@@ -1303,6 +1317,10 @@ async function searchOpenAlex(terms) {
         link: doi ? `https://doi.org/${doi}` : w.id || '',
         abstract: truncateAbstract(openAlexAbstract(w)),
         types,
+        // OpenAlex's own citation count for the work; carried only
+        // when the record has one, so the papers page's "Cited N
+        // times — OpenAlex" line never appears without it.
+        ...(typeof w.cited_by_count === 'number' ? { cited_by: w.cited_by_count } : {}),
         source: 'OpenAlex',
       };
     });
@@ -1355,6 +1373,17 @@ function mergeRecords(records) {
         if (!existing[field].includes(v)) existing[field].push(v);
       }
     }
+    // The new record-level flags merge by their own rules: the
+    // citation count keeps the highest figure any source reported,
+    // and the two booleans are true if any source said so.
+    if (
+      typeof rec.cited_by === 'number' &&
+      (typeof existing.cited_by !== 'number' || rec.cited_by > existing.cited_by)
+    ) {
+      existing.cited_by = rec.cited_by;
+    }
+    if (rec.free_full_text) existing.free_full_text = true;
+    if (rec.preprint) existing.preprint = true;
     if (!existing.sources.includes(rec.source)) existing.sources.push(rec.source);
   }
   const merged = [...byKey.values()].map((rec) => {
@@ -1376,6 +1405,9 @@ function mergeRecords(records) {
       subjects: rec.subjects || [],
       age_groups: rec.age_groups || [],
       sex: rec.sex || [],
+      ...(typeof rec.cited_by === 'number' ? { cited_by: rec.cited_by } : {}),
+      ...(rec.free_full_text ? { free_full_text: true } : {}),
+      ...(rec.preprint ? { preprint: true } : {}),
       sources: rec.sources,
       _relevance: rec._relevance || 0,
     };
@@ -1425,7 +1457,39 @@ async function handleResearchSearch(ctx, body) {
     return [502, { ok: false, error: 'sources_unavailable', sources: status }];
   }
   const results = mergeRecords(all).slice(0, 100);
+  // Run this study: a result whose DOI is the paper behind one of
+  // the store's protocols carries that protocol's handle, so the
+  // papers page can link straight to it. The map is built from the
+  // DOI inside each product's sfh citation (the same catalogue the
+  // protocol search reads, cached for 60 seconds). A catalogue
+  // failure never fails the search — the links simply do not ride.
+  try {
+    const doiMap = await loadProtocolDoiMap();
+    for (const rec of results) {
+      if (!rec.doi) continue;
+      const handle = doiMap.get(
+        rec.doi.toLowerCase().replace(/^https?:\/\/doi\.org\//, '').trim()
+      );
+      if (handle) rec.protocol_handle = handle;
+    }
+  } catch (err) {
+    console.error(`research-search protocol map: ${err && err.message}`);
+  }
   return [200, { ok: true, query, mode, terms, results, sources: status }];
+}
+
+async function loadProtocolDoiMap() {
+  const { products } = await loadProtocolCatalogue();
+  const map = new Map();
+  for (const p of products) {
+    const citation = p.fields && p.fields.citation;
+    if (!citation) continue;
+    const m = String(citation).match(/10\.\d{4,9}\/[^\s;,]+/);
+    if (!m) continue;
+    const doi = m[0].replace(/[.)\]]+$/, '').toLowerCase();
+    if (doi && !map.has(doi)) map.set(doi, p.handle);
+  }
+  return map;
 }
 
 /* --- Protocol search ---------------------------------------------------- */
