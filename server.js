@@ -919,6 +919,131 @@ async function handleSuggestionVote(ctx, body) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Article submissions (the researcher journal portal)                 */
+/*                                                                     */
+/*   /submission — a signed-in researcher submits an article for       */
+/*   review, with a chance to be published in the journal. Stored as   */
+/*   an sfh_submission metaobject (admin-only, storefront NONE) with   */
+/*   status "received"; the owner moves it through in_review,          */
+/*   accepted and declined in Admin → Content → Metaobjects, and       */
+/*   reads new arrivals in the daily mail sweep like support and       */
+/*   feedback. The service emails nothing itself.                      */
+/*   /submissions — the same signed-in member lists THEIR OWN          */
+/*   submissions with their statuses, newest first. Identity comes     */
+/*   from the signed proxy parameters only, and the list is filtered   */
+/*   to the caller's own member_id, so no one can read another         */
+/*   researcher's submissions through it.                              */
+/* ------------------------------------------------------------------ */
+
+const SUBMISSION_CREATE = `
+  mutation SfhSubmissionCreate($metaobject: MetaobjectCreateInput!) {
+    metaobjectCreate(metaobject: $metaobject) {
+      metaobject { id handle }
+      userErrors { field message }
+    }
+  }`;
+
+const SUBMISSIONS_LIST = `
+  query SfhSubmissions($type: String!, $first: Int!, $after: String) {
+    metaobjects(type: $type, first: $first, after: $after) {
+      nodes {
+        id
+        memberId: field(key: "member_id") { value }
+        title: field(key: "title") { value }
+        authors: field(key: "authors") { value }
+        status: field(key: "status") { value }
+        linkedSuggestion: field(key: "linked_suggestion") { value }
+        date: field(key: "date") { value }
+      }
+      pageInfo { hasNextPage endCursor }
+    }
+  }`;
+
+async function handleSubmission(ctx, body) {
+  const title = cleanText(body.title, 300);
+  if (!title) return [400, { ok: false, error: 'title_required' }];
+  const authors = cleanText(body.authors, 300);
+  if (!authors) return [400, { ok: false, error: 'authors_required' }];
+  const abstract = cleanText(body.abstract, 5000);
+  if (!abstract) return [400, { ok: false, error: 'abstract_required' }];
+  const manuscriptUrl = cleanText(body.manuscript_url, 500);
+  if (!manuscriptUrl) return [400, { ok: false, error: 'manuscript_url_required' }];
+  if (!/^https?:\/\/\S+$/i.test(manuscriptUrl)) {
+    return [400, { ok: false, error: 'bad_manuscript_url' }];
+  }
+  // Submissions carry no category: a category sent by an older form
+  // is accepted and ignored, and nothing is stored for it.
+  // Optional: the suggestion this article answers, named by its
+  // numeric metaobject id (a full GID is accepted and normalised,
+  // the same rule as suggestion votes). Anything else is refused
+  // rather than stored as noise.
+  let linkedSuggestion = '';
+  if (body.linked_suggestion !== undefined && body.linked_suggestion !== null && String(body.linked_suggestion).trim() !== '') {
+    linkedSuggestion = cleanMetaobjectId(body.linked_suggestion);
+    if (!linkedSuggestion) return [400, { ok: false, error: 'bad_linked_suggestion' }];
+  }
+  // The form's Institution field feeds the metaobject's institution
+  // field; an affiliations value is accepted as an alias for the
+  // same thing.
+  const institution = cleanText(body.institution, 200) || cleanText(body.affiliations, 200);
+  const { customer } = await readCustomer(ctx.customerGid);
+  const created = await adminGraphQL(SUBMISSION_CREATE, {
+    metaobject: {
+      type: 'sfh_submission',
+      fields: [
+        { key: 'title', value: title },
+        { key: 'authors', value: authors },
+        { key: 'abstract', value: abstract },
+        { key: 'manuscript_url', value: manuscriptUrl },
+        { key: 'linked_suggestion', value: linkedSuggestion },
+        { key: 'member_id', value: String(ctx.customerId) },
+        { key: 'member_name', value: memberDisplayName(customer) },
+        { key: 'institution', value: institution },
+        { key: 'status', value: 'received' },
+        { key: 'date', value: todayInShopTz() },
+      ],
+    },
+  });
+  assertNoUserErrors(created.metaobjectCreate, 'metaobjectCreate sfh_submission');
+  const gid = created.metaobjectCreate.metaobject.id;
+  return [200, { ok: true, submission_id: gid, id: cleanMetaobjectId(gid), status: 'received' }];
+}
+
+async function handleSubmissions(ctx, body) {
+  const mine = [];
+  let after = null;
+  let hasNext = true;
+  while (hasNext) {
+    const data = await adminGraphQL(SUBMISSIONS_LIST, {
+      type: 'sfh_submission',
+      first: 100,
+      after,
+    });
+    for (const node of data.metaobjects.nodes) {
+      if (node.memberId && node.memberId.value === String(ctx.customerId)) {
+        mine.push({
+          id: cleanMetaobjectId(node.id),
+          title: node.title ? node.title.value || '' : '',
+          authors: node.authors ? node.authors.value || '' : '',
+          status: node.status ? node.status.value || 'received' : 'received',
+          linked_suggestion: node.linkedSuggestion ? node.linkedSuggestion.value || '' : '',
+          date: node.date ? node.date.value || '' : '',
+        });
+      }
+    }
+    hasNext = data.metaobjects.pageInfo.hasNextPage;
+    after = data.metaobjects.pageInfo.endCursor;
+  }
+  // Newest first: by date, then by id (later submissions carry the
+  // larger metaobject id).
+  mine.sort((a, b) => {
+    if (a.date !== b.date) return a.date < b.date ? 1 : -1;
+    return Number(b.id || 0) - Number(a.id || 0);
+  });
+  return [200, { ok: true, submissions: mine.slice(0, 100) }];
+}
+
+/* ------------------------------------------------------------------ */
 /* Search engines (public — no member identity)                        */
 /*                                                                     */
 /* The two front doors of the platform, behind the same app proxy:     */
@@ -2394,6 +2519,8 @@ const ROUTES = {
   'list-publish': handleListPublish,
   suggest: handleSuggest,
   'suggestion-vote': handleSuggestionVote,
+  submission: handleSubmission,
+  submissions: handleSubmissions,
 };
 
 /* ------------------------------------------------------------------ */
