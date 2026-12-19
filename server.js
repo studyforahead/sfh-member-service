@@ -2816,6 +2816,109 @@ function cleanAuthors(list) {
   return { authors: names.slice(0, 8), authors_more: names.length > 8 };
 }
 
+/* --- Publication dates ---------------------------------------------- */
+/* Every record also carries the fullest publication date its source  */
+/* states, as `date`: "YYYY-MM-DD" when the source gives a day,       */
+/* "YYYY-MM" when it gives only a year and a month, and no field at   */
+/* all when it gives only a year — a day or month the source did not  */
+/* state is never invented. The date rides beside the year it has     */
+/* always carried; the year stays the record's coarse fact and the    */
+/* date the fine one, and a date window (see parseSearchConstraints)  */
+/* reads the date at the precision the window itself states.          */
+
+const MONTH_NAME_TO_NUM = {
+  jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
+  jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12,
+};
+
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+/* Builds the stored form from a year, month and day the source       */
+/* actually stated: null when the month is missing or not a real      */
+/* month (a year alone earns no date), the year-month when the day    */
+/* is missing, and the full date when the day is a real day of that   */
+/* month — a day that cannot exist (February 31) degrades the date    */
+/* to its year-month rather than standing as a fact it is not.        */
+function pubDateString(year, month, day) {
+  const y = Number(year);
+  if (!Number.isInteger(y) || y < 1000 || y > 2100) return null;
+  if (month === null || month === undefined || month === '') return null;
+  const m = Number(month);
+  if (!Number.isInteger(m) || m < 1 || m > 12) return null;
+  const ym = `${y}-${pad2(m)}`;
+  if (day === null || day === undefined || day === '') return ym;
+  const d = Number(day);
+  if (!Number.isInteger(d) || d < 1 || d > 31) return ym;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) {
+    return ym;
+  }
+  return `${ym}-${pad2(d)}`;
+}
+
+/* Reads a source's own ISO-shaped date string — "2026-12-18",        */
+/* "2026-12", "2026" — into the stored form, or null when it carries  */
+/* no more than a year or cannot be read at all. OpenAlex's           */
+/* publication_date, Semantic Scholar's publicationDate and Europe    */
+/* PMC's firstPublicationDate / firstIndexDate all arrive in this     */
+/* shape.                                                             */
+function parseIsoPubDate(value) {
+  const s = String(value || '').trim();
+  const m = s.match(/^(\d{4})(?:-(\d{1,2}))?(?:-(\d{1,2}))?/);
+  if (!m || m[2] === undefined) return null;
+  return pubDateString(m[1], m[2], m[3]);
+}
+
+/* PubMed states a date two ways: the structured PubDate elements     */
+/* (Year, Month, Day — the month a name or a number) and the          */
+/* MedlineDate string ("2026 Dec 18", "2026 Dec", "2026", a season    */
+/* like "2026 Winter", or a range like "2025 Dec-2026 Jan"). Both     */
+/* are read for exactly what they carry: a range yields its first     */
+/* stated year and month and no day, since neither end's day is       */
+/* stated, and a season yields no date at all.                        */
+function pubmedDate(pubDateBlock, medlineDate) {
+  const yearEl = xmlFirst(pubDateBlock, 'Year');
+  if (yearEl) {
+    const monthEl = xmlFirst(pubDateBlock, 'Month');
+    let month = null;
+    if (monthEl) {
+      const asNum = Number(monthEl);
+      month = Number.isInteger(asNum)
+        ? asNum
+        : MONTH_NAME_TO_NUM[monthEl.slice(0, 3).toLowerCase()] || null;
+    }
+    const dayEl = xmlFirst(pubDateBlock, 'Day');
+    return pubDateString(yearEl, month, dayEl === '' ? null : dayEl);
+  }
+  const md = String(medlineDate || '');
+  const ym = md.match(/\d{4}/);
+  if (!ym) return null;
+  const rest = md.slice(ym.index + 4);
+  const mm = rest.match(/(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/i);
+  if (!mm) return null;
+  const month = MONTH_NAME_TO_NUM[mm[1].slice(0, 3).toLowerCase()];
+  const after = rest.slice(mm.index + mm[0].length);
+  const dm = after.match(/^\s+(\d{1,2})\b/);
+  return pubDateString(ym[0], month, dm ? dm[1] : null);
+}
+
+/* Date precision: a full date outranks a year-month, which outranks  */
+/* no date at all. When two sources state the same work's date at    */
+/* different precision, the merged record keeps the most precise      */
+/* statement; at equal precision the first statement stands.          */
+function datePrecision(d) {
+  if (!d) return 0;
+  return d.length >= 10 ? 2 : 1;
+}
+
+function mergeDate(a, b) {
+  if (!a) return b || null;
+  if (!b) return a;
+  return datePrecision(b) > datePrecision(a) ? b : a;
+}
+
 /* --- PubMed (NCBI E-utilities) ------------------------------------- */
 
 function xmlUnescape(s) {
@@ -2849,13 +2952,17 @@ async function searchPubMed(terms, limit = 50, opts = {}) {
   // View constraints (see parseSearchConstraints): the year window
   // rides inside the term as a publication-date range, PubMed's own
   // way of bounding a search, and a Newest view asks for its date
-  // sort. PubMed has no citation sort, so a Most Cited view keeps
+  // sort. A date window rides the same range at day precision, in
+  // PubMed's own YYYY/MM/DD form, in place of the year bounds.
+  // PubMed has no citation sort, so a Most Cited view keeps
   // the relevance pool and the merge orders by the citation counts
   // the other sources carry. No constraints, the URL is exactly the
   // one this search has always sent.
   let term = terms;
-  if (opts.yearFrom != null || opts.yearTo != null) {
-    term += ` AND (${opts.yearFrom || 1000}[dp] : ${opts.yearTo || 3000}[dp])`;
+  if (opts.yearFrom != null || opts.yearTo != null || opts.dateFrom != null || opts.dateTo != null) {
+    const from = opts.dateFrom ? opts.dateFrom.replace(/-/g, '/') : opts.yearFrom || 1000;
+    const to = opts.dateTo ? opts.dateTo.replace(/-/g, '/') : opts.yearTo || 3000;
+    term += ` AND (${from}[dp] : ${to}[dp])`;
   }
   const sort = opts.sort === 'newest' ? 'pub_date' : 'relevance';
   const esearch = await fetchJson(
@@ -2893,11 +3000,12 @@ async function searchPubMed(terms, limit = 50, opts = {}) {
     const journal = xmlFirst(journalBlock, 'Title') || xmlFirst(journalBlock, 'ISOAbbreviation');
     const pubDateBlock = (block.match(/<PubDate>([\s\S]*?)<\/PubDate>/) || [])[1] || '';
     let year = xmlFirst(pubDateBlock, 'Year');
+    const medlineDate = xmlFirst(pubDateBlock, 'MedlineDate');
     if (!year) {
-      const md = xmlFirst(pubDateBlock, 'MedlineDate');
-      const ym = md.match(/\d{4}/);
+      const ym = medlineDate.match(/\d{4}/);
       year = ym ? ym[0] : '';
     }
+    const date = pubmedDate(pubDateBlock, medlineDate);
     const doiM =
       block.match(/<ELocationID[^>]*EIdType="doi"[^>]*>([^<]+)<\/ELocationID>/) ||
       block.match(/<ArticleId[^>]*IdType="doi"[^>]*>([^<]+)<\/ArticleId>/);
@@ -2908,6 +3016,7 @@ async function searchPubMed(terms, limit = 50, opts = {}) {
       ...cleanAuthors(authors),
       journal,
       year: year ? Number(year) || year : null,
+      ...(date ? { date } : {}),
       doi,
       link: doi
         ? `https://doi.org/${doi}`
@@ -2935,11 +3044,12 @@ async function searchEuropePmc(terms, limit = 50, opts = {}) {
   // View constraints ride in the query itself: the year window as a
   // first-publication-date range, full text and preprints as the
   // source's own query fields, and the sort as its sort parameter
-  // (citations or date). No constraints, the URL is unchanged.
+  // (citations or date). A date window rides the same range at its
+  // own day precision. No constraints, the URL is unchanged.
   let query = terms;
-  if (opts.yearFrom != null || opts.yearTo != null) {
-    const from = opts.yearFrom ? `${opts.yearFrom}-01-01` : '1000-01-01';
-    const to = opts.yearTo ? `${opts.yearTo}-12-31` : '3000-12-31';
+  if (opts.yearFrom != null || opts.yearTo != null || opts.dateFrom != null || opts.dateTo != null) {
+    const from = opts.dateFrom || (opts.yearFrom ? `${opts.yearFrom}-01-01` : '1000-01-01');
+    const to = opts.dateTo || (opts.yearTo ? `${opts.yearTo}-12-31` : '3000-12-31');
     query += ` AND (FIRST_PDATE:[${from} TO ${to}])`;
   }
   if (opts.fulltext) query += ' AND HAS_FT:y';
@@ -2970,11 +3080,16 @@ async function searchEuropePmc(terms, limit = 50, opts = {}) {
       const meshNames = ((r.meshHeadingList && r.meshHeadingList.meshHeading) || [])
         .map((h) => h && h.descriptorName)
         .filter(Boolean);
+      // The fullest date the record states: its first publication
+      // date, falling back to the date Europe PMC first indexed it.
+      // Either may carry a year and month only, or nothing usable.
+      const date = parseIsoPubDate(r.firstPublicationDate) || parseIsoPubDate(r.firstIndexDate);
       return {
         title: String(r.title).replace(/\s+/g, ' ').trim(),
         ...cleanAuthors(authors),
         journal: (r.journalInfo && r.journalInfo.journal && r.journalInfo.journal.title) || '',
         year: r.pubYear ? Number(r.pubYear) || r.pubYear : null,
+        ...(date ? { date } : {}),
         doi,
         link: doi
           ? `https://doi.org/${doi}`
@@ -3018,18 +3133,22 @@ async function searchEuropePmc(terms, limit = 50, opts = {}) {
 async function searchSemanticScholar(terms, limit = 50, opts = {}) {
   // View constraints: the year window rides as the API's own year
   // range, and Most Cited / Newest ask for its citation / date
-  // sorts. The citation count joins the field list only on a
-  // constrained call, so the merged record can carry the count this
-  // source reports; the unconstrained call is byte-for-byte the
-  // request this search has always sent.
+  // sorts. A date window rides as the API's publicationDateOrYear
+  // range, at day precision, in place of the year range. The
+  // citation count joins the field list only on a constrained
+  // call, so the merged record can carry the count this source
+  // reports; the publication date rides the field list on every
+  // call, since the merged record carries it whenever it is known.
   let extra = '';
-  if (opts.yearFrom != null || opts.yearTo != null) {
+  if (opts.dateFrom != null || opts.dateTo != null) {
+    extra += `&publicationDateOrYear=${opts.dateFrom || ''}:${opts.dateTo || ''}`;
+  } else if (opts.yearFrom != null || opts.yearTo != null) {
     extra += `&year=${opts.yearFrom || ''}-${opts.yearTo || ''}`;
   }
   if (opts.sort === 'most_cited') extra += '&sort=citationCount:desc';
   else if (opts.sort === 'newest') extra += '&sort=publicationDate:desc';
   const fields =
-    'title,authors,year,abstract,externalIds,venue,publicationTypes,url' +
+    'title,authors,year,publicationDate,abstract,externalIds,venue,publicationTypes,url' +
     (opts.constrained ? ',citationCount' : '');
   const data = await fetchJson(
     'https://api.semanticscholar.org/graph/v1/paper/search?limit=' +
@@ -3051,11 +3170,13 @@ async function searchSemanticScholar(terms, limit = 50, opts = {}) {
     .filter((p) => p && p.title)
     .map((p) => {
       const doi = (p.externalIds && p.externalIds.DOI) || '';
+      const date = parseIsoPubDate(p.publicationDate);
       return {
         title: String(p.title).replace(/\s+/g, ' ').trim(),
         ...cleanAuthors((p.authors || []).map((a) => a.name)),
         journal: p.venue || '',
         year: p.year || null,
+        ...(date ? { date } : {}),
         doi,
         link: doi ? `https://doi.org/${doi}` : p.url || '',
         abstract: truncateAbstract(p.abstract || ''),
@@ -3087,10 +3208,14 @@ async function searchOpenAlex(terms, limit = 50, opts = {}) {
   // own budget. The mailto (polite pool) is kept either way.
   // View constraints ride as this API's own filter and sort
   // parameters: publication-date bounds, full text, preprints, and
-  // citation or date order. No constraints, the URL is unchanged.
+  // citation or date order. A date window's bounds ride the same
+  // filters at their own day precision, in place of the dates the
+  // year bounds derive. No constraints, the URL is unchanged.
   const filters = [];
-  if (opts.yearFrom != null) filters.push(`from_publication_date:${opts.yearFrom}-01-01`);
-  if (opts.yearTo != null) filters.push(`to_publication_date:${opts.yearTo}-12-31`);
+  if (opts.dateFrom != null) filters.push(`from_publication_date:${opts.dateFrom}`);
+  else if (opts.yearFrom != null) filters.push(`from_publication_date:${opts.yearFrom}-01-01`);
+  if (opts.dateTo != null) filters.push(`to_publication_date:${opts.dateTo}`);
+  else if (opts.yearTo != null) filters.push(`to_publication_date:${opts.yearTo}-12-31`);
   if (opts.fulltext) filters.push('has_fulltext:true');
   if (opts.preprints) filters.push('type:preprint');
   const sortParam =
@@ -3116,12 +3241,14 @@ async function searchOpenAlex(terms, limit = 50, opts = {}) {
       const doi = String(w.doi || '').replace(/^https?:\/\/doi\.org\//, '');
       const types = [];
       if (w.type) types.push(w.type);
+      const date = parseIsoPubDate(w.publication_date);
       return {
         title: String(w.title).replace(/\s+/g, ' ').trim(),
         ...cleanAuthors((w.authorships || []).map((a) => a.author && a.author.display_name)),
         journal:
           (w.primary_location && w.primary_location.source && w.primary_location.source.display_name) || '',
         year: w.publication_year || null,
+        ...(date ? { date } : {}),
         doi,
         link: doi ? `https://doi.org/${doi}` : w.id || '',
         abstract: truncateAbstract(openAlexAbstract(w)),
@@ -3197,6 +3324,7 @@ function foldEntryInto(base, other) {
   }
   if (!base.journal && other.journal) base.journal = other.journal;
   if (!base.year && other.year) base.year = other.year;
+  if (other.date) base.date = mergeDate(base.date, other.date);
   if (
     (!base.authors || base.authors.length === 0) &&
     other.authors &&
@@ -3349,6 +3477,9 @@ function mergeRecords(records) {
     }
     if (!existing.journal && rec.journal) existing.journal = rec.journal;
     if (!existing.year && rec.year) existing.year = rec.year;
+    // The date merges by precision, not by arrival: the most
+    // precise statement any source made is the one kept.
+    if (rec.date) existing.date = mergeDate(existing.date, rec.date);
     if (!existing.link && rec.link) existing.link = rec.link;
     if ((!existing.authors || existing.authors.length === 0) && rec.authors && rec.authors.length) {
       existing.authors = rec.authors;
@@ -3397,6 +3528,7 @@ function mergeRecords(records) {
       authors_more: !!rec.authors_more,
       journal: rec.journal || '',
       year: rec.year || null,
+      ...(rec.date ? { date: rec.date } : {}),
       doi: rec.doi || '',
       link: rec.link || '',
       abstract: rec.abstract || '',
@@ -3754,6 +3886,16 @@ function applyPowerFilters(records, power) {
 /* unconstrained request runs exactly the search it always has —      */
 /* the cache key proves it, since only a constrained request keys     */
 /* on anything beyond the query.                                      */
+/*                                                                    */
+/* A date window (date_from / date_to, YYYY-MM-DD) is the same kind   */
+/* of constraint at day precision — the papers page's This Week and   */
+/* This Month views send one. Each source expresses it natively at    */
+/* that precision, the fetch widens the same way, and the merge       */
+/* enforces it at the precision the window itself states: a window   */
+/* spanning whole calendar years admits a record that knows only     */
+/* its year, while a narrower window admits only records carrying a  */
+/* full date inside it — a record whose date is missing, or coarser  */
+/* than the window, is excluded, never guessed in.                    */
 
 const CONSTRAINED_FETCH_LIMIT = 200;
 
@@ -3770,11 +3912,31 @@ function parseSearchConstraints(body) {
     yearFrom = yearTo;
     yearTo = t;
   }
+  // A date bound counts only as a real calendar date in full
+  // YYYY-MM-DD form; anything else is no bound at all, never a
+  // guessed one.
+  const fullDate = (v) => {
+    if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v)) return null;
+    const [y, m, d] = v.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d
+      ? v
+      : null;
+  };
+  let dateFrom = fullDate(body.date_from);
+  let dateTo = fullDate(body.date_to);
+  if (dateFrom !== null && dateTo !== null && dateFrom > dateTo) {
+    const t = dateFrom;
+    dateFrom = dateTo;
+    dateTo = t;
+  }
   const sort = ['best', 'newest', 'most_cited'].includes(body.sort) ? body.sort : 'best';
   const flag = (v) => v === true || v === 1 || v === '1' || v === 'true';
   const c = {
     yearFrom,
     yearTo,
+    dateFrom,
+    dateTo,
     sort,
     fulltext: flag(body.fulltext),
     preprints: flag(body.preprints),
@@ -3784,14 +3946,18 @@ function parseSearchConstraints(body) {
   c.constrained =
     c.yearFrom !== null ||
     c.yearTo !== null ||
+    c.dateFrom !== null ||
+    c.dateTo !== null ||
     c.sort !== 'best' ||
     c.fulltext ||
     c.preprints ||
     c.cited100 ||
     c.cross;
   // The wider pool is for the views whose records a relevance fetch
-  // buries: anything bounded above by a year, and the citation order.
-  c.widePool = c.yearTo !== null || c.sort === 'most_cited';
+  // buries: anything bounded above by a year or a date, anything
+  // bounded below by a date, and the citation order.
+  c.widePool =
+    c.yearTo !== null || c.dateFrom !== null || c.dateTo !== null || c.sort === 'most_cited';
   return c;
 }
 
@@ -3801,6 +3967,8 @@ function searchCacheKeyFor(query, c) {
   const parts = [base];
   if (c.yearFrom !== null) parts.push(`from:${c.yearFrom}`);
   if (c.yearTo !== null) parts.push(`to:${c.yearTo}`);
+  if (c.dateFrom !== null) parts.push(`dfrom:${c.dateFrom}`);
+  if (c.dateTo !== null) parts.push(`dto:${c.dateTo}`);
   if (c.sort !== 'best') parts.push(`sort:${c.sort}`);
   if (c.fulltext) parts.push('fulltext');
   if (c.preprints) parts.push('preprints');
@@ -3810,12 +3978,12 @@ function searchCacheKeyFor(query, c) {
 }
 
 /* Applies the whole constraint set to the merged list: the year     */
-/* window and the four flags as filters (a record with no year       */
-/* cannot prove it sits inside a window, so it falls), then the      */
-/* view's own order for Newest and Most Cited — pure meanings, the   */
-/* same ones the page computes, with a retracted paper still sunk    */
-/* below everything, as Best Match has always held it. Best leaves   */
-/* the merged order untouched.                                       */
+/* window, the date window and the four flags as filters (a record   */
+/* that cannot prove it sits inside a window, at the precision the   */
+/* window states, falls), then the view's own order for Newest and  */
+/* Most Cited — pure meanings, the same ones the page computes,      */
+/* with a retracted paper still sunk below everything, as Best Match */
+/* has always held it. Best leaves the merged order untouched.       */
 function applySearchConstraints(records, c) {
   let out = records;
   if (c.yearFrom !== null || c.yearTo !== null) {
@@ -3824,6 +3992,38 @@ function applySearchConstraints(records, c) {
       if (y === null) return false;
       if (c.yearFrom !== null && y < c.yearFrom) return false;
       if (c.yearTo !== null && y > c.yearTo) return false;
+      return true;
+    });
+  }
+  if (c.dateFrom !== null || c.dateTo !== null) {
+    // A date window binds at the precision the window itself
+    // states. A window whose bounds sit on whole calendar years
+    // (a January 1 start, a December 31 end, either end open) asks
+    // at year precision, so a record is judged by the fullest date
+    // it carries: a full date against the bounds themselves, a
+    // year-month against the bounds' year-months, a bare year
+    // against the bounds' years. Any narrower window asks at day
+    // precision, and only a record carrying a full date inside it
+    // stands — a year-month or a bare year is never guessed in.
+    const yearAligned =
+      (c.dateFrom === null || c.dateFrom.slice(5) === '01-01') &&
+      (c.dateTo === null || c.dateTo.slice(5) === '12-31');
+    out = out.filter((r) => {
+      if (r.date && r.date.length >= 10) {
+        if (c.dateFrom !== null && r.date < c.dateFrom) return false;
+        if (c.dateTo !== null && r.date > c.dateTo) return false;
+        return true;
+      }
+      if (!yearAligned) return false;
+      if (r.date) {
+        if (c.dateFrom !== null && r.date < c.dateFrom.slice(0, 7)) return false;
+        if (c.dateTo !== null && r.date > c.dateTo.slice(0, 7)) return false;
+        return true;
+      }
+      const y = Number(r.year) || null;
+      if (y === null) return false;
+      if (c.dateFrom !== null && y < Number(c.dateFrom.slice(0, 4))) return false;
+      if (c.dateTo !== null && y > Number(c.dateTo.slice(0, 4))) return false;
       return true;
     });
   }
@@ -3999,15 +4199,17 @@ async function loadProtocolDoiMap() {
 /*   is what the graph returned, most-cited first, at most ten each way.  */
 
 const S2_PAPER_FIELDS =
-  'title,authors,year,abstract,externalIds,venue,publicationTypes,url,citationCount';
+  'title,authors,year,publicationDate,abstract,externalIds,venue,publicationTypes,url,citationCount';
 
 function s2PaperRecord(p) {
   const doi = (p.externalIds && p.externalIds.DOI) || '';
+  const date = parseIsoPubDate(p.publicationDate);
   return {
     title: String(p.title || '').replace(/\s+/g, ' ').trim(),
     ...cleanAuthors((p.authors || []).map((a) => a && a.name)),
     journal: p.venue || '',
     year: p.year || null,
+    ...(date ? { date } : {}),
     doi,
     link: doi ? `https://doi.org/${doi}` : p.url || '',
     abstract: truncateAbstract(p.abstract || ''),

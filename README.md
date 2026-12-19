@@ -97,7 +97,7 @@ Failure: `{ "ok": false, "error": "<code>" }` with a matching HTTP status.
 | `/run-day` | `{ "handle", "state": "done" \| "skip" }` | Marks today (store timezone) on the active run; a same-day re-mark overwrites. No active run answers `404 no_active_run` | `{ handle, date, today_state }` |
 | `/run-stop` | `{ "handle" }` | Sets the active run's state to `stopped` (kept in the member's history) | `{ handle, state: "stopped" }` |
 | `/today` | `{}` | Nothing | `{ runs, awaiting_review, studies, new_questions, docs_expiring }` — the member's runs with their reported state (a finite run past its last day reports `completed`), the completed runs still waiting for the member's review, the researcher prompts for the caller's own studies (`studies.due` / `studies.quiet`), unclaimed suggestions in the categories of the caller's own studies (newest 5: `{ suggestion_id, question }`; only for members who own at least one study, and empty otherwise) and the caller's ethics-approval documents expiring within thirty days or already past (`{ doc_id, study_id, title, expires, overdue }`, soonest first). See the data-layer section below |
-| `/research-search` | `{ "query" }`, optionally with a view's constraints: `year_from`, `year_to`, `sort` (`best` / `newest` / `most_cited`), `fulltext`, `preprints`, `cited100`, `cross` | Nothing — reads the four public research APIs only | `{ query, mode, terms, results, sources }` (see Search below) |
+| `/research-search` | `{ "query" }`, optionally with a view's constraints: `year_from`, `year_to`, `date_from`, `date_to` (`YYYY-MM-DD`), `sort` (`best` / `newest` / `most_cited`), `fulltext`, `preprints`, `cited100`, `cross` | Nothing — reads the four public research APIs only | `{ query, mode, terms, results, sources }` (see Search below) |
 | `/protocol-search` | `{ "problem" }` (or `{ "query" }`) | Nothing — reads products and review counts | `{ query, results, total_protocols }` (see Search below) |
 | `/health` (GET) | — | — | `{ "ok": true }` |
 
@@ -157,7 +157,8 @@ OpenAlex in parallel with the query's key terms — each source fetches
 up to 50 records per query — merges the records and
 dedupes them by DOI (falling back to normalised title), and returns at
 most 100 merged results. The request may also carry a view's
-constraints — `year_from`, `year_to` (integers), `sort` (`"best"`,
+constraints — `year_from`, `year_to` (integers), `date_from`,
+`date_to` (`YYYY-MM-DD`), `sort` (`"best"`,
 `"newest"` or `"most_cited"`) and the flags `fulltext`, `preprints`,
 `cited100`, `cross` — and the service then applies them at query time:
 each source takes the constraints it can express natively (PubMed a
@@ -167,7 +168,8 @@ citation / date sorts; Semantic Scholar a year range and its citation
 / date sorts, with `citationCount` added to the field list; OpenAlex
 `from_publication_date` / `to_publication_date` / `has_fulltext` /
 `type:preprint` filters and its `cited_by_count` / date sorts), a
-year-bounded or Most Cited view fetches a wider pool per source (200),
+year- or date-bounded or Most Cited view fetches a wider pool per
+source (200),
 and the merged list is then filtered to the window and flags and, for
 Newest and Most Cited, ordered by year or citation count (a retracted
 record still sinks last). This is what the papers page's dropdown
@@ -175,7 +177,18 @@ views (Most Cited Classics, Before 2000, the access filters) send, so
 a view pulls its own papers instead of cutting the default haul
 client-side. The response shape never changes, and a request with no
 constraints runs exactly the standing search; the response cache keys
-on the query plus the full constraint set. Each result
+on the query plus the full constraint set. A date window is the year
+window at day precision — the papers page's This Week and This Month
+views send one: each source expresses it natively at that precision
+(PubMed a `YYYY/MM/DD` range in the term, Europe PMC the same
+`FIRST_PDATE` range with the given dates, Semantic Scholar a
+`publicationDateOrYear` range, OpenAlex the same publication-date
+filters with the given dates), and the merged list is then filtered
+at the precision the window itself states: a window spanning whole
+calendar years admits a record that knows only its year or its year
+and month, while a narrower window admits only records carrying a
+full date inside it — a record whose date is missing, or coarser
+than the window, is excluded, never guessed in. Each result
 carries `title`, `authors`, `journal`, `year`, `doi`, `link`, a
 sensibly truncated `abstract`, the `sources` that surfaced it, and a
 study-design classification on the platform's strength scale, derived
@@ -197,8 +210,12 @@ groups are the seven MeSH groups kept separate: `infant`, `child`,
 of `male`, `female`. Semantic Scholar and OpenAlex carry no MeSH, so
 their records get empty lists: the papers page renders no chips for
 an empty group and the record matches no choice in that filter
-group. Nothing is inferred from title or abstract text. Three more fields ride only when a source states them, and are
-absent otherwise: `cited_by` (OpenAlex's `cited_by_count` for the
+group. Nothing is inferred from title or abstract text. Four more fields ride only when a source states them, and are
+absent otherwise: `date` (the fullest publication date any source
+states for the work — `YYYY-MM-DD` when a day is stated, `YYYY-MM`
+when only a year and month are; a work whose sources state only a
+year carries no `date`, and on a merged record the most precise
+statement wins), `cited_by` (OpenAlex's `cited_by_count` for the
 work; on a merged record, the highest figure any source reported),
 `free_full_text: true` (Europe PMC marks the record open access or
 carries a full-text URL) and `preprint: true` (Europe PMC carries the
