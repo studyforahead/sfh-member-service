@@ -35,6 +35,18 @@ Member clicks "To run" on a protocol page
 Because identity comes from Shopify's signed parameters, a member can only
 ever write their own lists, likes and reviews.
 
+**Protected customer data (2026-12-18).** The service deliberately does
+not read Shopify protected customer fields — the customer's first name,
+last name, email or phone. The app does not yet hold Shopify's protected
+customer data approval, and asking for those fields makes the Admin API
+refuse the whole customer read with ACCESS_DENIED (the outage of
+2026-12-18, when every signed-in route returned 500). The customer read
+asks only for the id and the `sfh` metafields. A member's public name
+therefore comes from their `sfh.username` metafield, with the plain word
+"Member" as the fallback until a username is set. When the approval
+lands, the name fields can be restored to the customer read, and the
+first-name fallback with them.
+
 ## Endpoint contract (what the theme calls)
 
 All endpoints are `POST` with a JSON body, reached through the app proxy

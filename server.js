@@ -310,12 +310,17 @@ function verifyProxySignature(query) {
 /* Customer metafields (the member's own data)                         */
 /* ------------------------------------------------------------------ */
 
+/* The customer read asks for the id and the sfh metafields ONLY.   */
+/* Shopify name fields (firstName, lastName) are Protected Customer */
+/* Data: without the app's protected-data approval the Admin API    */
+/* refuses the whole query with ACCESS_DENIED, which took every     */
+/* signed-in route down on 2026-12-18. Public names come from the   */
+/* sfh.username metafield instead (see memberPublicName). Restore   */
+/* the name fields here only once the approval lands.               */
 const CUSTOMER_FIELDS_QUERY = `
   query SfhCustomerFields($id: ID!) {
     customer(id: $id) {
       id
-      firstName
-      lastName
       metafields(namespace: "sfh", first: 50) {
         nodes { key value }
       }
@@ -895,10 +900,6 @@ function cleanMemberId(v) {
   return /^\d{1,20}$/.test(s) ? s : null;
 }
 
-function memberDisplayName(customer) {
-  return [customer.firstName, customer.lastName].filter(Boolean).join(' ').trim() || 'Member';
-}
-
 /* ------------------------------------------------------------------ */
 /* Usernames                                                           */
 /*                                                                     */
@@ -908,7 +909,9 @@ function memberDisplayName(customer) {
 /* one posts as "Anonymous" and no one is bylined with a forced       */
 /* real name. The username lives in the member's sfh.username         */
 /* customer metafield (json, like the other sfh fields). A member     */
-/* with no username set falls back to their first name only.          */
+/* with no username set falls back to the plain word "Member": the    */
+/* service does not read Shopify's name fields at all (protected      */
+/* customer data, approval pending — see CUSTOMER_FIELDS_QUERY).      */
 /* ------------------------------------------------------------------ */
 
 const USERNAME_RE = /^[A-Za-z0-9_.]{3,24}$/;
@@ -926,13 +929,14 @@ function storedUsername(fields) {
 }
 
 // The name the platform shows for a member: their username when one
-// is set, else their first name only, else the plain word "Member".
+// is set, else the plain word "Member". (Until the protected
+// customer data approval lands the service holds no Shopify name
+// fields to fall back to; the customer argument stays in the
+// signature for the call sites and for that later restore.)
 function memberPublicName(customer, fields) {
   const username = storedUsername(fields);
   if (username) return username;
-  const first =
-    customer && typeof customer.firstName === 'string' ? customer.firstName.trim() : '';
-  return first || 'Member';
+  return 'Member';
 }
 
 const USERNAME_SCAN_QUERY = `
@@ -1466,7 +1470,7 @@ async function handleSubmission(ctx, body) {
   // field; an affiliations value is accepted as an alias for the
   // same thing.
   const institution = cleanText(body.institution, 200) || cleanText(body.affiliations, 200);
-  const { customer } = await readCustomer(ctx.customerGid);
+  const { customer, fields } = await readCustomer(ctx.customerGid);
   const created = await adminGraphQL(SUBMISSION_CREATE, {
     metaobject: {
       type: 'sfh_submission',
@@ -1477,7 +1481,7 @@ async function handleSubmission(ctx, body) {
         { key: 'manuscript_url', value: manuscriptUrl },
         { key: 'linked_suggestion', value: linkedSuggestion },
         { key: 'member_id', value: String(ctx.customerId) },
-        { key: 'member_name', value: memberDisplayName(customer) },
+        { key: 'member_name', value: memberPublicName(customer, fields) },
         { key: 'institution', value: institution },
         { key: 'status', value: 'received' },
         { key: 'date', value: todayInShopTz() },
